@@ -25,21 +25,31 @@ export interface PeerDeps {
 /** A machine's default and the ports its WSL distros take (see config.ts). */
 export const DEFAULT_REPORTER_PORTS = [8787, 8788, 8789, 8790] as const;
 
-/** Online peers from `tailscale status --json`; empty when the CLI is absent. */
-export async function tailscalePeers(timeoutMs = 5_000): Promise<string[]> {
-  try {
-    const { stdout } = await spawnRunner({ command: "tailscale", prefix: [] }, ["status", "--json"], timeoutMs);
-    const status = JSON.parse(stdout) as { Peer?: Record<string, { Online?: boolean; TailscaleIPs?: unknown }> };
-    const addresses: string[] = [];
-    for (const peer of Object.values(status.Peer ?? {})) {
-      if (peer.Online !== true || !Array.isArray(peer.TailscaleIPs)) continue;
-      const ipv4 = peer.TailscaleIPs.find((ip): ip is string => typeof ip === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(ip));
-      if (ipv4) addresses.push(ipv4);
+/** Online peers from `tailscale status --json`; empty when the CLI is absent.
+ * Under WSL with mirrored networking Tailscale runs on Windows, so, as for
+ * the address (serve.ts `tailscaleIp`), the Windows CLI answers when the
+ * distro has no Tailscale of its own. */
+export async function tailscalePeers(
+  timeoutMs = 5_000,
+  run: typeof spawnRunner = spawnRunner,
+  wsl: boolean = Boolean(process.env["WSL_DISTRO_NAME"]),
+): Promise<string[]> {
+  for (const command of wsl ? ["tailscale", "tailscale.exe"] : ["tailscale"]) {
+    try {
+      const { stdout } = await run({ command, prefix: [] }, ["status", "--json"], timeoutMs);
+      const status = JSON.parse(stdout) as { Peer?: Record<string, { Online?: boolean; TailscaleIPs?: unknown }> | null };
+      const addresses: string[] = [];
+      for (const peer of Object.values(status.Peer ?? {})) {
+        if (peer.Online !== true || !Array.isArray(peer.TailscaleIPs)) continue;
+        const ipv4 = peer.TailscaleIPs.find((ip): ip is string => typeof ip === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(ip));
+        if (ipv4) addresses.push(ipv4);
+      }
+      if (addresses.length > 0) return addresses;
+    } catch {
+      /* no CLI, or Tailscale is stopped: try the next one */
     }
-    return addresses;
-  } catch {
-    return [];
   }
+  return [];
 }
 
 const MAX_PEERS = 64;

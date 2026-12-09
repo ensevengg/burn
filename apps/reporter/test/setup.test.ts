@@ -270,6 +270,28 @@ describe("peer discovery (ADR 0005)", () => {
   const config = configSchema.parse({ environmentSlug: "hub", environmentName: "Hub" });
   const deps = { now: Date.now, exporterCheck: async () => config.tokscalePin, exporterScan: async () => "", usage: async () => [] };
 
+  test("WSL lists peers through the Windows CLI when the distro has no Tailscale", async () => {
+    const { tailscalePeers } = await import("../src/peers");
+    const status = JSON.stringify({
+      Peer: {
+        a: { Online: true, TailscaleIPs: ["100.64.0.5", "fd7a:115c:a1e0::5"] },
+        b: { Online: false, TailscaleIPs: ["100.64.0.6"] },
+      },
+    });
+    const asked: string[] = [];
+    const run = async ({ command }: { command: string }) => {
+      asked.push(command);
+      if (command === "tailscale.exe") return { stdout: `${status}\r\n`, stderr: "" };
+      throw new Error("not found");
+    };
+    expect(await tailscalePeers(1_000, run, true)).toEqual(["100.64.0.5"]);
+    expect(asked).toEqual(["tailscale", "tailscale.exe"]);
+    asked.length = 0;
+    // Elsewhere only the native CLI is asked.
+    expect(await tailscalePeers(1_000, run, false)).toEqual([]);
+    expect(asked).toEqual(["tailscale"]);
+  });
+
   test("lists other reporters among the tailnet peers and skips everything else", async () => {
     const { PeerDirectory } = await import("../src/peers");
     const { startLiveServer } = await import("../src/serve");
