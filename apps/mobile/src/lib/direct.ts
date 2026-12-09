@@ -60,6 +60,10 @@ export interface DirectPullStatus {
 
 export interface DirectPullOptions {
   pingTimeoutMs?: number;
+  /** A machine that answered on its last pass and misses the first ping is
+   * pinged once more after this pause, with the longer timeout. */
+  pingRetryDelayMs?: number;
+  pingRetryTimeoutMs?: number;
   quotaTimeoutMs?: number;
   metricsTimeoutMs?: number;
   full?: boolean;
@@ -129,6 +133,19 @@ function fullHashKey(envId: string): string {
  * the digests of the snapshot a reconciliation in progress is downloading. */
 function digestsKey(envId: string, pending = false): string {
   return `direct_digests_${pending ? "pending_" : ""}${envId}`;
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** Machine clocks within this of the phone's are taken at their word. */
@@ -587,15 +604,31 @@ async function pullDirectUnlocked(
           : httpLiveApiFor(machine.baseUrl, options.fetchImpl ?? fetch),
       );
       try {
-        const pingTimeout = withTimeout(
-          probeSignal,
-          options.pingTimeoutMs ?? 2_500,
-        );
+        const pingWithin = async (timeoutMs: number) => {
+          const pingTimeout = withTimeout(probeSignal, timeoutMs);
+          try {
+            return await api.ping(pingTimeout.signal);
+          } finally {
+            pingTimeout.cancel();
+          }
+        };
         let ping;
         try {
-          ping = await api.ping(pingTimeout.signal);
-        } finally {
-          pingTimeout.cancel();
+          ping = await pingWithin(options.pingTimeoutMs ?? 2_500);
+        } catch (err) {
+          // Right after the phone wakes, the tailnet path is often still
+          // coming up. A machine that answered on its last pass gets one
+          // patient retry; one already marked unreachable settles at once.
+          if (
+            options.continuation ||
+            machine.lastError !== null ||
+            probeSignal.aborted ||
+            describeFailure(err).state !== "offline"
+          )
+            throw err;
+          await pause(options.pingRetryDelayMs ?? 750, probeSignal);
+          assertActive();
+          ping = await pingWithin(options.pingRetryTimeoutMs ?? 6_000);
         }
         assertActive();
         if (ping.slug !== machine.slug) {
