@@ -61,9 +61,9 @@ export interface DirectPullStatus {
 export interface DirectPullOptions {
   pingTimeoutMs?: number;
   /** A machine that answered on its last pass and misses the first ping is
-   * pinged once more after this pause, with the longer timeout. */
+   * pinged again, this far apart, until the window closes. */
   pingRetryDelayMs?: number;
-  pingRetryTimeoutMs?: number;
+  pingRetryWindowMs?: number;
   quotaTimeoutMs?: number;
   metricsTimeoutMs?: number;
   full?: boolean;
@@ -617,8 +617,10 @@ async function pullDirectUnlocked(
           ping = await pingWithin(options.pingTimeoutMs ?? 2_500);
         } catch (err) {
           // Right after the phone wakes, the tailnet path is often still
-          // coming up. A machine that answered on its last pass gets one
-          // patient retry; one already marked unreachable settles at once.
+          // coming up: requests hang, or fail at once before the VPN or the
+          // reporter answers. A machine that answered on its last pass keeps
+          // being pinged for a while; one already marked unreachable settles
+          // at once. Timers are real, so the budget uses the real clock.
           if (
             options.continuation ||
             machine.lastError !== null ||
@@ -626,9 +628,23 @@ async function pullDirectUnlocked(
             describeFailure(err).state !== "offline"
           )
             throw err;
-          await pause(options.pingRetryDelayMs ?? 750, probeSignal);
-          assertActive();
-          ping = await pingWithin(options.pingRetryTimeoutMs ?? 6_000);
+          const delayMs = options.pingRetryDelayMs ?? 750;
+          const until = Date.now() + (options.pingRetryWindowMs ?? 6_000);
+          for (;;) {
+            await pause(delayMs, probeSignal);
+            assertActive();
+            try {
+              ping = await pingWithin(Math.max(1, until - Date.now()));
+              break;
+            } catch (again) {
+              if (
+                probeSignal.aborted ||
+                describeFailure(again).state !== "offline" ||
+                Date.now() + delayMs >= until
+              )
+                throw again;
+            }
+          }
         }
         assertActive();
         if (ping.slug !== machine.slug) {

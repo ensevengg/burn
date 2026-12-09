@@ -243,7 +243,7 @@ describe("direct pull", () => {
     await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }) });
     // The machine then goes away; the stored advertisement survives the failed pull.
     seen.failPing = new LiveUnreachableError("offline");
-    await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }), pingRetryDelayMs: 1 });
+    await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }), pingRetryDelayMs: 1, pingRetryWindowMs: 20 });
     const [system] = await querySystems(fx.db);
     expect(system).toMatchObject({ endpoint: "http://win:8787", capabilities: ["power-mode"] });
     await removeDirectMachine(fx.db, id);
@@ -550,6 +550,7 @@ describe("direct pull", () => {
             : fast(endpoint),
         now: () => 2_000,
         pingRetryDelayMs: 1,
+        pingRetryWindowMs: 20,
       });
       for (let i = 0; i < 50 && events.length < 2; i++) await new Promise((r) => setTimeout(r, 1));
       expect(events).toEqual([
@@ -1834,16 +1835,17 @@ describe("first pull after the phone wakes", () => {
     };
     return { api, pings: () => pings };
   }
-  const fast = { pingRetryDelayMs: 1, pingRetryTimeoutMs: 1_000 };
+  const fast = { pingRetryDelayMs: 1, pingRetryWindowMs: 60 };
 
-  test("a machine that answered last time gets a second, patient ping", async () => {
+  test("a machine that answered last time is pinged again until it answers", async () => {
     const fx = mirrorFixture();
     const machine = waking(0);
     await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
-    const wake = waking(1);
+    // Fails at once three times (VPN not up, then a proxy's 502), then answers.
+    const wake = waking(4);
     const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => wake.api, ...fast });
     expect(status!.state).toBe("live");
-    expect(wake.pings()).toBe(2);
+    expect(wake.pings()).toBe(5);
   });
 
   test("a machine already marked unreachable settles on its first miss", async () => {
@@ -1851,10 +1853,13 @@ describe("first pull after the phone wakes", () => {
     const machine = waking(0);
     await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
     const down = waking(Infinity);
+    // The first miss keeps pinging until the window closes...
     expect((await pullDirectFromMachines(fx.db, { apiFor: () => down.api, ...fast }))[0]!.state).toBe("offline");
-    expect(down.pings()).toBe(2);
+    const firstPass = down.pings();
+    expect(firstPass).toBeGreaterThan(2);
+    // ...but once marked unreachable, the next pass settles on one ping.
     expect((await pullDirectFromMachines(fx.db, { apiFor: () => down.api, ...fast }))[0]!.state).toBe("offline");
-    expect(down.pings()).toBe(3);
+    expect(down.pings()).toBe(firstPass + 1);
   });
 
   test("a malformed answer is not retried", async () => {
