@@ -131,6 +131,13 @@ export function powerProfilesDaemon(run: CommandRunner = runCommand, root = "/sy
     },
     set: async (mode) => {
       try {
+        // The daemon ignores a request for the profile it believes is active.
+        // After a hotkey it did not follow it can still hold `mode` while the
+        // kernel runs another profile, so step through the coolest other
+        // profile first; otherwise the request never reaches the kernel.
+        const held = parseProfilesList(await run("powerprofilesctl", ["list"], 5_000));
+        const detour = held.mode === mode ? held.modes.find((other) => other !== mode) : undefined;
+        if (detour !== undefined) await run("powerprofilesctl", ["set", detour], 8_000);
         await run("powerprofilesctl", ["set", mode], 8_000);
       } catch (err) {
         const denied = deniedMessage(err);

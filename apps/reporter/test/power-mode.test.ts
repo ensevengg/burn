@@ -77,9 +77,28 @@ describe("power-profiles-daemon", () => {
     const calls: string[][] = [];
     await powerProfilesDaemon(async (command, args) => {
       calls.push([command, ...args]);
-      return "";
+      return args[0] === "list" ? PPD_LIST : "";
     }).set("performance");
-    expect(calls).toEqual([["powerprofilesctl", "set", "performance"]]);
+    expect(calls).toEqual([["powerprofilesctl", "list"], ["powerprofilesctl", "set", "performance"]]);
+  });
+
+  test("a mode the daemon already holds still reaches a kernel that moved without it", async () => {
+    // A hotkey put the kernel on low-power; the daemon still says balanced and
+    // would ignore "set balanced" on its own.
+    const root = sysRoot();
+    writeFileSync(join(root, "firmware/acpi/platform_profile"), "low-power\n");
+    const calls: string[][] = [];
+    const driver = powerProfilesDaemon(async (command, args) => {
+      calls.push([command, ...args]);
+      return args[0] === "list" ? PPD_LIST : "";
+    }, root);
+    expect((await driver.read()).mode).toBe("power-saver");
+    calls.length = 0;
+    await driver.set("balanced");
+    expect(calls.filter((call) => call[1] === "set")).toEqual([
+      ["powerprofilesctl", "set", "power-saver"],
+      ["powerprofilesctl", "set", "balanced"],
+    ]);
   });
 });
 
