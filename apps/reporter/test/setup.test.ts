@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { parseLivePing } from "@burn/sync-api";
 import { configPath, configSchema, defaultIdentity, loadConfig, loadOrInitConfig } from "../src/config";
 import { runInit } from "../src/commands";
-import { hasLocalAddress, superviseLiveServer, tailnetAddress } from "../src/serve";
+import { hasLocalAddress, startLiveServer, superviseLiveServer, tailnetAddress } from "../src/serve";
 import { daemonCommand, systemdUnit } from "../src/service";
 
 let dir: string;
@@ -159,6 +159,45 @@ describe("following Tailscale", () => {
       answering = true;
       expect(bound).toEqual(["127.0.0.2", "127.0.0.2"]);
       expect(live.current().port).toBe(port);
+      expect(parseLivePing(await (await fetch(`http://127.0.0.2:${port}/ping`)).json()).slug).toBe("boot");
+    } finally {
+      live.stop();
+    }
+  });
+
+  test.skipIf(platform() !== "linux")("a rebind that fails to bind retries on the next tick and stops the old listener once", async () => {
+    let answering = true;
+    let checks = 0;
+    let failNext = false;
+    let stops = 0;
+    const bound: string[] = [];
+    const live = await superviseLiveServer(config, {
+      port: 0, deps, pollMs: 10, detect: async () => "127.0.0.2",
+      selfCheck: async () => { checks++; return answering; },
+      onBound: (handle) => bound.push(handle.hostname),
+      start: async (...args) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("EADDRNOTAVAIL");
+        }
+        const handle = await startLiveServer(...args);
+        const stop = handle.stop;
+        return { ...handle, stop: () => { stops++; stop(); } };
+      },
+    });
+    try {
+      const port = live.current().port;
+      while (checks < 1) await Bun.sleep(5);
+      answering = false;
+      failNext = true;
+      const before = checks;
+      while (bound.length < 2) await Bun.sleep(5);
+      // Two misses, one failed bind, then the very next tick binds without
+      // asking the stopped listener twice more.
+      expect(checks - before).toBe(2);
+      expect(stops).toBe(1);
+      expect(live.current().port).toBe(port);
+      answering = true;
       expect(parseLivePing(await (await fetch(`http://127.0.0.2:${port}/ping`)).json()).slug).toBe("boot");
     } finally {
       live.stop();
