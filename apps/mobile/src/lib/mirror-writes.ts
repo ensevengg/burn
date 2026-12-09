@@ -302,6 +302,43 @@ export async function mergeQuota(
   );
 }
 
+/** A provider can stop reporting a metric (a promotional tier ends, a plan
+ * drops a limit). For each provider account this machine just read
+ * successfully, drop its stored successful metrics the reading no longer
+ * contains. Only rows older than the reading go, so a stale response cannot
+ * retire a fresher one; a row stamped implausibly far ahead goes as well.
+ * Caller holds the mirror write lock and transaction. */
+export async function retireUnreportedQuotas(
+  db: SQLiteDatabase,
+  environmentId: string,
+  readings: readonly { quota: MachineQuotaInput; fetchedAt: string }[],
+  latestPlausibleMs: number | null = null,
+): Promise<void> {
+  const accounts = new Map<string, { provider: string; accountKey: string; metrics: Set<string>; oldest: string }>();
+  for (const { quota, fetchedAt } of readings) {
+    if (quota.status !== "ok") continue;
+    const id = JSON.stringify([quota.provider, quota.accountKey]);
+    const account = accounts.get(id);
+    if (!account)
+      accounts.set(id, { provider: quota.provider, accountKey: quota.accountKey, metrics: new Set([quota.metric]), oldest: fetchedAt });
+    else {
+      account.metrics.add(quota.metric);
+      if (Date.parse(fetchedAt) < Date.parse(account.oldest)) account.oldest = fetchedAt;
+    }
+  }
+  const plausible = latestPlausibleMs === null ? null : new Date(latestPlausibleMs).toISOString();
+  for (const { provider, accountKey, metrics, oldest } of accounts.values()) {
+    const kept = [...metrics];
+    await db.runAsync(
+      `delete from quota_snapshots
+        where environment_id=? and provider=? and account_key=? and status='ok'
+          and metric not in (${kept.map(() => "?").join(",")})
+          and (julianday(fetched_at)<julianday(?) or julianday(fetched_at)>julianday(?))`,
+      [environmentId, provider, accountKey, ...kept, oldest, plausible],
+    );
+  }
+}
+
 /** Caller holds the mirror write lock and transaction. Keep 24 hours locally;
  * overlapping peer histories do not create duplicate samples. */
 export async function mergeMetrics(

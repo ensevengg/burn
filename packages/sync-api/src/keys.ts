@@ -19,7 +19,10 @@ import type { CostSource } from "./types";
  *
  * quota_snapshots = environment/provider/account/metric/status. Preserve the
  * source collection time; newer samples replace older samples, and success
- * and error channels remain separate. UI freshness is account-level.
+ * and error channels remain separate. UI freshness is account-level. A
+ * successful reading of an account retires that machine's older successful
+ * rows for metrics the reading no longer contains, and the UI hides a metric
+ * trailing its account's newest reading by over an hour.
  *
  * environments and direct_machines: natural key = slug. WSL and Windows use
  * distinct slugs and may share a host_group.

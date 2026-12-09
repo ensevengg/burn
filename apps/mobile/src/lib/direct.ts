@@ -3,6 +3,7 @@ import {
   forgetReconciliation,
   mergePeerEvents,
   mergeQuota,
+  retireUnreportedQuotas,
   mergeMetrics,
   resetReconciledSessions,
   trackReconciledSessions,
@@ -19,6 +20,7 @@ import {
   validateLiveApi,
   LiveError,
   type LiveApi,
+  type MachineQuotaInput,
 } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { invalidateEventCache } from "../data/repository";
@@ -151,6 +153,28 @@ function quotaCollectedAt(
   return Math.abs(machineAheadMs) > QUOTA_SKEW_TOLERANCE_MS
     ? new Date(Date.parse(source) - machineAheadMs).toISOString()
     : source;
+}
+
+/** Caller holds the mirror write lock and transaction. Merges one quota
+ * response, then retires metrics its accounts stopped reporting. */
+async function mergeQuotaPage(
+  db: SQLiteDatabase,
+  environmentId: string,
+  page: { generatedAt: string; quotas: readonly MachineQuotaInput[] },
+  skewMs: number,
+  latestPlausibleMs: number,
+  assertActive: () => void,
+): Promise<void> {
+  const readings = page.quotas.map((quota) => ({
+    quota,
+    fetchedAt: quotaCollectedAt(quota, page.generatedAt, skewMs),
+  }));
+  for (const { quota, fetchedAt } of readings) {
+    await mergeQuota(db, environmentId, quota, fetchedAt, latestPlausibleMs);
+    assertActive();
+  }
+  await retireUnreportedQuotas(db, environmentId, readings, latestPlausibleMs);
+  assertActive();
 }
 
 /** Set when a machine reports a different tokscale pin; a parser change can
@@ -641,16 +665,9 @@ async function pullDirectUnlocked(
                   const fresh = await api.quotas(again.signal);
                   await withWriteLock(async () => {
                     assertActive();
-                    await db.withTransactionAsync(async () => {
-                      for (const quota of fresh.quotas) {
-                        await mergeQuota(
-                          db, machine.id, quota,
-                          quotaCollectedAt(quota, fresh.generatedAt, skewMs),
-                          now() + QUOTA_SKEW_TOLERANCE_MS,
-                        );
-                        assertActive();
-                      }
-                    });
+                    await db.withTransactionAsync(() =>
+                      mergeQuotaPage(db, machine.id, fresh, skewMs, now() + QUOTA_SKEW_TOLERANCE_MS, assertActive),
+                    );
                   });
                   publishMirrorChange(db, "quotas");
                 } finally {
@@ -660,18 +677,11 @@ async function pullDirectUnlocked(
             let quotaError: string | null = null;
             await withWriteLock(async () => {
               assertActive();
-              await db.withTransactionAsync(async () => {
-                for (const quota of page.quotas) {
-                  await mergeQuota(
-                    db, machine.id, quota,
-                    quotaCollectedAt(quota, page.generatedAt, skewMs),
-                    now() + QUOTA_SKEW_TOLERANCE_MS,
-                  );
-                  if (quota.status === "error")
-                    quotaError = quota.error ?? "Quota check failed";
-                  assertActive();
-                }
-              });
+              await db.withTransactionAsync(() =>
+                mergeQuotaPage(db, machine.id, page, skewMs, now() + QUOTA_SKEW_TOLERANCE_MS, assertActive),
+              );
+              for (const quota of page.quotas)
+                if (quota.status === "error") quotaError = quota.error ?? "Quota check failed";
             });
             publishMirrorChange(db, "quotas");
             return {
