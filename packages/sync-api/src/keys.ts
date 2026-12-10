@@ -22,7 +22,8 @@ import type { CostSource } from "./types";
  * and error channels remain separate. UI freshness is account-level. A
  * successful reading of an account retires that machine's older successful
  * rows for metrics the reading no longer contains, and the UI hides a metric
- * trailing its account's newest reading by over an hour.
+ * trailing its account's newest reading by over an hour. Accounts without an
+ * id (NO_QUOTA_ACCOUNT) are told apart by plan for that comparison.
  *
  * environments and direct_machines: natural key = slug. WSL and Windows use
  * distinct slugs and may share a host_group.
@@ -149,10 +150,14 @@ export function liveEventId(environmentSlug: string, client: string, dedupKey: s
   return sha256HexUtf8(`${environmentSlug}|${normalizedClient}|${dedupKey}`);
 }
 
+/** Account key of a provider that reports no account id. Different accounts
+ * of such a provider share it, so it is not proof of one account. */
+export const NO_QUOTA_ACCOUNT = "no-account";
+
 /** Quota account key: stable per provider account. Falls back safely. */
 export function quotaAccountKey(providerAccountId: string | null | undefined): string {
   const trimmed = providerAccountId?.trim();
-  return trimmed ? trimmed : "no-account";
+  return trimmed ? trimmed : NO_QUOTA_ACCOUNT;
 }
 
 /** Metric label derived from a tokscale usage metric row. */

@@ -18,7 +18,7 @@ function ping(slug: string, serverNowMs: number): LivePing {
 
 function quota(metric: string, over: Partial<MachineQuotaInput> = {}): MachineQuotaInput {
   return {
-    provider: "claude", accountKey: "me", accountLabel: null, plan: "pro", metric, usedPercent: 20,
+    provider: "claude", accountKey: "no-account", accountLabel: null, plan: "pro", metric, usedPercent: 20,
     remainingPercent: null, remainingLabel: null, resetsAt: null, creditStatus: null, spendControl: null,
     status: "ok", error: null, sourceOffsetMinutes: 0, ...over,
   };
@@ -59,7 +59,7 @@ test("a metric the provider stopped reporting leaves the mirror on the next pull
   ];
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
   expect(await metrics(fx.db)).toEqual([
-    "claude/me/session", "claude/me/weekly", "claude/me/weekly_fable", "zai/no-account/tokens",
+    "claude/no-account/session", "claude/no-account/weekly", "claude/no-account/weekly_fable", "zai/no-account/tokens",
   ]);
 
   // Fable access ends; Z.ai's check fails this time.
@@ -69,7 +69,7 @@ test("a metric the provider stopped reporting leaves the mirror on the next pull
     quota("unknown", { provider: "zai", accountKey: "no-account", status: "error", error: "timeout" }),
   ];
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-  expect(await metrics(fx.db)).toEqual(["claude/me/session", "claude/me/weekly", "zai/no-account/tokens"]);
+  expect(await metrics(fx.db)).toEqual(["claude/no-account/session", "claude/no-account/weekly", "zai/no-account/tokens"]);
   expect(
     await fx.db.getFirstAsync("select count(*) as n from quota_snapshots where metric = 'weekly_fable'"),
   ).toEqual({ n: 0 });
@@ -88,7 +88,7 @@ test("a stale quota response cannot retire a metric read after it", async () => 
   cachy.state.generatedAtMs = clock - 30 * MINUTE;
   cachy.state.quotas = [quota("session")];
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-  expect(await metrics(fx.db)).toEqual(["claude/me/session", "claude/me/weekly_fable"]);
+  expect(await metrics(fx.db)).toEqual(["claude/no-account/session", "claude/no-account/weekly_fable"]);
 });
 
 test("an offline machine's reading of a withdrawn metric is hidden once the account moves on", async () => {
@@ -110,16 +110,38 @@ test("an offline machine's reading of a withdrawn metric is hidden once the acco
   clock += 30 * MINUTE;
   cachy.state.quotas = [quota("session")];
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-  expect(await metrics(fx.db)).toEqual(["claude/me/session", "claude/me/weekly_fable"]);
+  expect(await metrics(fx.db)).toEqual(["claude/no-account/session", "claude/no-account/weekly_fable"]);
 
   clock += 60 * MINUTE;
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-  expect(await metrics(fx.db)).toEqual(["claude/me/session"]);
+  expect(await metrics(fx.db)).toEqual(["claude/no-account/session"]);
 
   // A machine that still reads the metric brings it back.
   windows.state.offline = false;
   clock += MINUTE;
   windows.state.quotas = [quota("session"), quota("weekly_fable")];
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-  expect(await metrics(fx.db)).toEqual(["claude/me/session", "claude/me/weekly_fable"]);
+  expect(await metrics(fx.db)).toEqual(["claude/no-account/session", "claude/no-account/weekly_fable"]);
+});
+
+test("two id-less accounts on different plans are not one account", async () => {
+  const fx = mirrorFixture();
+  let clock = Date.now() - 6 * 60 * MINUTE;
+  const lite = machine("lite", () => clock);
+  const pro = machine("pro", () => clock);
+  const apis: Record<string, LiveApi> = { "http://lite": lite.api, "http://pro": pro.api };
+  const apiFor = (endpoint: string) => apis[endpoint]!;
+  await addDirectMachine(fx.db, "http://lite", { apiFor });
+  await addDirectMachine(fx.db, "http://pro", { apiFor });
+  // Two people's Z.ai plans; neither provider reading carries an account id.
+  const zai = (metric: string, plan: string) => quota(metric, { provider: "zai", accountKey: "no-account", plan });
+  lite.state.quotas = [zai("tokens", "lite")];
+  pro.state.quotas = [zai("tokens", "pro"), zai("web_searches", "pro")];
+  await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
+
+  // The pro machine sleeps for hours; its plan's extra limit stays visible.
+  pro.state.offline = true;
+  clock += 3 * 60 * MINUTE;
+  await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
+  expect(await metrics(fx.db)).toEqual(["zai/no-account/tokens", "zai/no-account/web_searches"]);
 });

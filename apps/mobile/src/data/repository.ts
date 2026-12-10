@@ -4,6 +4,7 @@
  * are computed in the reporting timezone (D8). Shared window reads and
  * cooperative reducers keep large histories from monopolizing the UI thread.
  */
+import { NO_QUOTA_ACCOUNT } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { bucketKey, bucketLabel, type Granularity } from "../lib/format";
 import { createYieldBudget, runCooperatively, runImmediately } from "../lib/cooperative";
@@ -685,6 +686,14 @@ export async function queryWindowOverview(
  * since without it. Machines that read it themselves retire it on their pull. */
 export const QUOTA_METRIC_RETIRED_AFTER_MS = 60 * 60_000;
 
+/** The account a reading belongs to, for deciding a metric was withdrawn.
+ * Providers without account ids share one key, so their plan separates two
+ * accounts (e.g. two machines signed in to different Z.ai plans). */
+function quotaAccountIdentity(r: Record<string, unknown>): string {
+  const key = String(r["account_key"]);
+  return JSON.stringify([String(r["provider"]), key, key === NO_QUOTA_ACCOUNT ? (r["plan"] ?? null) : null]);
+}
+
 export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
   // A reading stamped later than now cannot be the freshest; it was written by
   // a machine whose clock ran ahead. It ranks behind every plausible reading
@@ -698,7 +707,7 @@ export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
   for (const r of rows) {
     const at = Date.parse(String(r["fetched_at"]));
     if (!(at <= latestPlausibleMs)) continue;
-    const account = JSON.stringify([String(r["provider"]), String(r["account_key"])]);
+    const account = quotaAccountIdentity(r);
     if (at > (accountNewest.get(account) ?? -Infinity)) accountNewest.set(account, at);
   }
   const seen = new Set<string>();
@@ -709,7 +718,7 @@ export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
     const dedupKey = JSON.stringify([provider, String(r["account_key"]), metric]);
     if (seen.has(dedupKey)) continue; // freshest row wins (rows are ordered by collection time; demo rows may tie)
     seen.add(dedupKey);
-    const newest = accountNewest.get(JSON.stringify([provider, String(r["account_key"])]));
+    const newest = accountNewest.get(quotaAccountIdentity(r));
     if (newest !== undefined && Date.parse(String(r["fetched_at"])) < newest - QUOTA_METRIC_RETIRED_AFTER_MS) continue;
     const usedPercent = r["used_percent"] === null ? null : Number(r["used_percent"]);
     const reportedRemaining = r["remaining_percent"] === null ? null : Number(r["remaining_percent"]);
