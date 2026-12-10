@@ -6,13 +6,31 @@
  */
 import { normalizeMachineUrl } from "./direct";
 
+/** The `url` parameter of a link's query, or null when absent or malformed.
+ * Parsed by hand: React Native's URLSearchParams throws on malformed percent
+ * escapes (an uncaught throw in a link handler closes the app) and cuts a
+ * value at its first `=`, unlike the WHATWG parser the tests run against. */
+function urlParameter(query: string): string | null {
+  for (const pair of query.split("&")) {
+    const at = pair.indexOf("=");
+    const name = at === -1 ? pair : pair.slice(0, at);
+    if (name !== "url") continue;
+    try {
+      return decodeURIComponent(pair.slice(at + 1).replace(/\+/g, " "));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /** The machine URL in a scanned code or opened link, or null for anything else. */
 export function parsePairingCode(text: string): string | null {
   const trimmed = text.trim();
   let candidate = trimmed;
-  const link = /^burn:\/\/add\/?\?(.*)$/i.exec(trimmed);
+  const link = /^burn:\/\/add\/?\?([^#]*)/i.exec(trimmed);
   if (link) {
-    const url = new URLSearchParams(link[1]).get("url");
+    const url = urlParameter(link[1]!);
     if (url === null) return null;
     candidate = url;
   } else if (!/^https?:\/\//i.test(trimmed)) {

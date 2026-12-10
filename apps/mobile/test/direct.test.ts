@@ -243,7 +243,7 @@ describe("direct pull", () => {
     await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }) });
     // The machine then goes away; the stored advertisement survives the failed pull.
     seen.failPing = new LiveUnreachableError("offline");
-    await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }) });
+    await pullDirectFromMachines(fx.db, { apiFor: directApiFor({ "http://win:8787": seen }), pingRetryDelayMs: 1, pingRetryWindowMs: 20 });
     const [system] = await querySystems(fx.db);
     expect(system).toMatchObject({ endpoint: "http://win:8787", capabilities: ["power-mode"] });
     await removeDirectMachine(fx.db, id);
@@ -549,6 +549,8 @@ describe("direct pull", () => {
               }
             : fast(endpoint),
         now: () => 2_000,
+        pingRetryDelayMs: 1,
+        pingRetryWindowMs: 20,
       });
       for (let i = 0; i < 50 && events.length < 2; i++) await new Promise((r) => setTimeout(r, 1));
       expect(events).toEqual([
@@ -1816,4 +1818,97 @@ test("registered machines reveal the unregistered reporters on the tailnet", asy
   expect(await discoverPeerMachines(fx.db, { apiFor: (endpoint) => apis[endpoint]! })).toEqual([]);
   apis["http://a"] = { ...base("a"), peers: async () => ({ peers: [{ ...peer("ccc"), url: "http://evil.example/x" }] }) };
   expect(await discoverPeerMachines(fx.db, { apiFor: (endpoint) => apis[endpoint]! })).toEqual([]);
+});
+
+describe("first pull after the phone wakes", () => {
+  /** Unreachable for the first `misses` pings, as a tailnet path coming up is. */
+  function waking(misses: number) {
+    const entry: FakeEntry = { seenSince: [], seenPingSignal: null };
+    let pings = 0;
+    const base = directApiFor({ "http://win:8787": entry })("http://win:8787");
+    const api: LiveApi = {
+      ...base,
+      ping: async (signal) => {
+        if (++pings <= misses) throw new LiveUnreachableError("http://win:8787/ping: timed out after 2500ms");
+        return base.ping(signal);
+      },
+    };
+    return { api, pings: () => pings };
+  }
+  const fast = { pingRetryDelayMs: 1, pingRetryWindowMs: 60 };
+
+  test("a machine that answered last time is pinged again until it answers", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    // Fails at once four times (VPN not up, then a proxy's 502), then answers.
+    const wake = waking(4);
+    const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => wake.api, ...fast });
+    expect(status!.state).toBe("live");
+    expect(wake.pings()).toBe(5);
+  });
+
+  test("a machine already marked unreachable settles on its first miss", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    const down = waking(Infinity);
+    // The first miss keeps pinging until the window closes...
+    expect((await pullDirectFromMachines(fx.db, { apiFor: () => down.api, ...fast }))[0]!.state).toBe("offline");
+    const firstPass = down.pings();
+    expect(firstPass).toBeGreaterThan(2);
+    // ...but once marked unreachable, the next pass settles on one ping.
+    expect((await pullDirectFromMachines(fx.db, { apiFor: () => down.api, ...fast }))[0]!.state).toBe("offline");
+    expect(down.pings()).toBe(firstPass + 1);
+  });
+
+  test("a quota error on the last pass does not count as unreachable", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    // The machine answers, but its quota check fails (no quotas configured).
+    const [first] = await pullDirectFromMachines(fx.db, { apiFor: () => machine.api, ...fast });
+    expect(first!.state).toBe("live");
+    expect(first!.quotaError).not.toBeNull();
+    expect((await listDirectMachines(fx.db))[0]!.lastError).not.toBeNull();
+    const wake = waking(2);
+    expect((await pullDirectFromMachines(fx.db, { apiFor: () => wake.api, ...fast }))[0]!.state).toBe("live");
+    expect(wake.pings()).toBe(3);
+  });
+
+  test("a first ping that hangs until its timeout is retried", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    let pings = 0;
+    const hanging: LiveApi = {
+      ...machine.api,
+      ping: (signal) => {
+        if (++pings > 1) return machine.api.ping(signal);
+        // The tailnet path is not up yet: the request never answers.
+        return new Promise((_, reject) =>
+          signal?.addEventListener("abort", () => reject(new LiveUnreachableError("timed out")), { once: true }),
+        );
+      },
+    };
+    const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => hanging, pingTimeoutMs: 20, ...fast });
+    expect(status!.state).toBe("live");
+    expect(pings).toBe(2);
+  });
+
+  test("a malformed answer is not retried", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    let pings = 0;
+    const broken: LiveApi = {
+      ...machine.api,
+      ping: async () => {
+        pings += 1;
+        throw new LiveError("http://win:8787/ping: response was not valid JSON");
+      },
+    };
+    expect((await pullDirectFromMachines(fx.db, { apiFor: () => broken, ...fast }))[0]!.state).toBe("error");
+    expect(pings).toBe(1);
+  });
 });

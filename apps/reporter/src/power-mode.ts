@@ -118,6 +118,21 @@ export function daemonProfileFor(kernel: string): string | null {
  * the daemon follows seconds later, or not at all. The kernel profile drives
  * the fan curve, so it wins whenever the two disagree. */
 export function powerProfilesDaemon(run: CommandRunner = runCommand, root = "/sys"): PowerModeDriver {
+  /** The daemon-vocabulary profile the kernel runs, when the daemon holds
+   * `mode` but the kernel does not; null when they agree or either cannot
+   * be read (a plain set is then the best available request). */
+  const divergedKernelProfile = async (mode: string): Promise<string | null> => {
+    let held: BackendReading;
+    try {
+      held = parseProfilesList(await run("powerprofilesctl", ["list"], 5_000));
+    } catch {
+      return null;
+    }
+    if (held.mode !== mode) return null;
+    const kernel = await text(`${root}/firmware/acpi/platform_profile`);
+    const running = kernel ? daemonProfileFor(kernel) : null;
+    return running !== null && running !== mode && held.modes.includes(running) ? running : null;
+  };
   return {
     backend: "power-profiles-daemon",
     read: async () => {
@@ -131,6 +146,14 @@ export function powerProfilesDaemon(run: CommandRunner = runCommand, root = "/sy
     },
     set: async (mode) => {
       try {
+        // The daemon ignores a request for the profile it believes is active.
+        // After a hotkey it did not follow it can still hold `mode` while the
+        // kernel runs another profile. Then first tell the daemon the profile
+        // the kernel already runs: that changes nothing on the machine, and
+        // the request for `mode` that follows reaches the kernel. If that
+        // second step fails, the machine stays where it was.
+        const running = await divergedKernelProfile(mode);
+        if (running !== null) await run("powerprofilesctl", ["set", running], 8_000);
         await run("powerprofilesctl", ["set", mode], 8_000);
       } catch (err) {
         const denied = deniedMessage(err);
