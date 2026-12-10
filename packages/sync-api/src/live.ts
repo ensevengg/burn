@@ -276,7 +276,15 @@ export function httpLiveApiFor(
     const length = Number(response.headers.get("content-length"));
     if (length > 16_000_000)
       throw new LiveError("Live response exceeds the size limit");
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // The connection dropped or the deadline passed mid-body (a large
+      // page over a relayed tailnet path): the machine stopped answering,
+      // which is not a malformed payload.
+      throw new LiveUnreachableError(`${base}${path}: ${(err as Error).message}`);
+    }
     if (text.length > 16_000_000)
       throw new LiveError("Decoded live response exceeds the size limit");
     let body: unknown;

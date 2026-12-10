@@ -5,6 +5,7 @@
  * event. Pure per-event reducers remain as the reference the tests compare
  * against.
  */
+import { NO_QUOTA_ACCOUNT } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { bucketKey, bucketLabel, constantZoneOffset, type Granularity } from "../lib/format";
 import { createYieldBudget, runImmediately } from "../lib/cooperative";
@@ -722,14 +723,35 @@ export function periodChange(current: number, previous: number | null): number |
   return (current - previous) / previous;
 }
 
+/** A metric whose newest reading trails its account's newest reading by more
+ * than this was dropped by the provider; another machine reported the account
+ * since without it. Machines that read it themselves retire it on their pull. */
+export const QUOTA_METRIC_RETIRED_AFTER_MS = 60 * 60_000;
+
+/** The account a reading belongs to, for deciding a metric was withdrawn.
+ * Providers without account ids share one key, so their plan separates two
+ * accounts (e.g. two machines signed in to different Z.ai plans). */
+function quotaAccountIdentity(r: Record<string, unknown>): string {
+  const key = String(r["account_key"]);
+  return JSON.stringify([String(r["provider"]), key, key === NO_QUOTA_ACCOUNT ? (r["plan"] ?? null) : null]);
+}
+
 export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
   // A reading stamped later than now cannot be the freshest; it was written by
   // a machine whose clock ran ahead. It ranks behind every plausible reading
   // and is shown only when nothing else exists.
+  const latestPlausibleMs = Date.now() + 5 * 60_000;
   const rows = await db.getAllAsync<Record<string, unknown>>(
     "select provider, account_key, account_label, plan, metric, used_percent, remaining_percent, remaining_label, resets_at, fetched_at from quota_snapshots where status = 'ok' order by provider, metric, julianday(fetched_at) > julianday(?), julianday(fetched_at) desc",
-    [new Date(Date.now() + 5 * 60_000).toISOString()],
+    [new Date(latestPlausibleMs).toISOString()],
   );
+  const accountNewest = new Map<string, number>();
+  for (const r of rows) {
+    const at = Date.parse(String(r["fetched_at"]));
+    if (!(at <= latestPlausibleMs)) continue;
+    const account = quotaAccountIdentity(r);
+    if (at > (accountNewest.get(account) ?? -Infinity)) accountNewest.set(account, at);
+  }
   const seen = new Set<string>();
   const cards: QuotaCard[] = [];
   for (const r of rows) {
@@ -738,6 +760,8 @@ export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
     const dedupKey = JSON.stringify([provider, String(r["account_key"]), metric]);
     if (seen.has(dedupKey)) continue; // freshest row wins (rows are ordered by collection time; demo rows may tie)
     seen.add(dedupKey);
+    const newest = accountNewest.get(quotaAccountIdentity(r));
+    if (newest !== undefined && Date.parse(String(r["fetched_at"])) < newest - QUOTA_METRIC_RETIRED_AFTER_MS) continue;
     const usedPercent = r["used_percent"] === null ? null : Number(r["used_percent"]);
     const reportedRemaining = r["remaining_percent"] === null ? null : Number(r["remaining_percent"]);
     const remainingPercent = reportedRemaining ?? (usedPercent === null ? null : 100 - usedPercent);

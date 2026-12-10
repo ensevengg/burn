@@ -3,6 +3,7 @@ import {
   forgetReconciliation,
   mergePeerEvents,
   mergeQuota,
+  retireUnreportedQuotas,
   mergeMetrics,
   resetReconciledSessions,
   trackReconciledSessions,
@@ -19,6 +20,7 @@ import {
   validateLiveApi,
   LiveError,
   type LiveApi,
+  type MachineQuotaInput,
 } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { invalidateEventCache } from "../data/repository";
@@ -58,6 +60,10 @@ export interface DirectPullStatus {
 
 export interface DirectPullOptions {
   pingTimeoutMs?: number;
+  /** A machine that answered on its last pass and misses the first ping is
+   * pinged again, this far apart, until the window closes. */
+  pingRetryDelayMs?: number;
+  pingRetryWindowMs?: number;
   quotaTimeoutMs?: number;
   metricsTimeoutMs?: number;
   full?: boolean;
@@ -111,6 +117,13 @@ export function capabilitiesKey(envId: string): string {
   return `direct_caps_${envId}`;
 }
 
+/** Present while the machine's last pass ended unreachable (its ping or a
+ * request failed to connect). `last_error` also carries quota and health
+ * errors from passes that reached the machine, so it cannot say this. */
+function unreachableKey(envId: string): string {
+  return `direct_unreachable_${envId}`;
+}
+
 function legacyCursorKey(envId: string): string {
   return `direct_since_${envId}`;
 }
@@ -127,6 +140,19 @@ function fullHashKey(envId: string): string {
  * the digests of the snapshot a reconciliation in progress is downloading. */
 function digestsKey(envId: string, pending = false): string {
   return `direct_digests_${pending ? "pending_" : ""}${envId}`;
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 /** Machine clocks within this of the phone's are taken at their word. */
@@ -151,6 +177,28 @@ function quotaCollectedAt(
   return Math.abs(machineAheadMs) > QUOTA_SKEW_TOLERANCE_MS
     ? new Date(Date.parse(source) - machineAheadMs).toISOString()
     : source;
+}
+
+/** Caller holds the mirror write lock and transaction. Merges one quota
+ * response, then retires metrics its accounts stopped reporting. */
+async function mergeQuotaPage(
+  db: SQLiteDatabase,
+  environmentId: string,
+  page: { generatedAt: string; quotas: readonly MachineQuotaInput[] },
+  skewMs: number,
+  latestPlausibleMs: number,
+  assertActive: () => void,
+): Promise<void> {
+  const readings = page.quotas.map((quota) => ({
+    quota,
+    fetchedAt: quotaCollectedAt(quota, page.generatedAt, skewMs),
+  }));
+  for (const { quota, fetchedAt } of readings) {
+    await mergeQuota(db, environmentId, quota, fetchedAt, latestPlausibleMs);
+    assertActive();
+  }
+  await retireUnreportedQuotas(db, environmentId, readings, latestPlausibleMs);
+  assertActive();
 }
 
 /** Set when a machine reports a different tokscale pin; a parser change can
@@ -434,6 +482,7 @@ export async function removeDirectMachine(
         digestsKey(environmentId, true),
         reparseKey(environmentId),
         capabilitiesKey(environmentId),
+        unreachableKey(environmentId),
       ])
         await kvDelete(db, key);
       await forgetReconciliation(db, environmentId);
@@ -563,15 +612,49 @@ async function pullDirectUnlocked(
           : httpLiveApiFor(machine.baseUrl, options.fetchImpl ?? fetch),
       );
       try {
-        const pingTimeout = withTimeout(
-          probeSignal,
-          options.pingTimeoutMs ?? 2_500,
-        );
+        const pingWithin = async (timeoutMs: number) => {
+          const pingTimeout = withTimeout(probeSignal, timeoutMs);
+          try {
+            return await api.ping(pingTimeout.signal);
+          } finally {
+            pingTimeout.cancel();
+          }
+        };
+        const wasUnreachable =
+          (await db.getFirstAsync("select 1 from kv where key = ?", [unreachableKey(machine.id)])) !== null;
         let ping;
         try {
-          ping = await api.ping(pingTimeout.signal);
-        } finally {
-          pingTimeout.cancel();
+          ping = await pingWithin(options.pingTimeoutMs ?? 2_500);
+        } catch (err) {
+          // Right after the phone wakes, the tailnet path is often still
+          // coming up: requests hang, or fail at once before the VPN or the
+          // reporter answers. A machine that answered on its last pass keeps
+          // being pinged for a while; one already marked unreachable settles
+          // at once. Timers are real, so the budget uses the real clock.
+          if (
+            options.continuation ||
+            wasUnreachable ||
+            probeSignal.aborted ||
+            describeFailure(err).state !== "offline"
+          )
+            throw err;
+          const delayMs = options.pingRetryDelayMs ?? 750;
+          const until = Date.now() + (options.pingRetryWindowMs ?? 6_000);
+          for (;;) {
+            await pause(delayMs, probeSignal);
+            assertActive();
+            try {
+              ping = await pingWithin(Math.max(1, until - Date.now()));
+              break;
+            } catch (again) {
+              if (
+                probeSignal.aborted ||
+                describeFailure(again).state !== "offline" ||
+                Date.now() + delayMs >= until
+              )
+                throw again;
+            }
+          }
         }
         assertActive();
         if (ping.slug !== machine.slug) {
@@ -601,6 +684,7 @@ async function pullDirectUnlocked(
               [new Date(now()).toISOString(), machine.id],
             );
             await notePinChange(db, machine.id, ping.tokscaleVersion);
+            await kvDelete(db, unreachableKey(machine.id));
             await kvSetString(db, capabilitiesKey(machine.id), JSON.stringify(ping.capabilities ?? []));
             await db.runAsync(
               `update environments set reporter_version=?,tokscale_version=?,export_schema=?,reporting_timezone=?,host_group=coalesce(?,host_group),last_heartbeat_at=? where id=?`,
@@ -641,16 +725,9 @@ async function pullDirectUnlocked(
                   const fresh = await api.quotas(again.signal);
                   await withWriteLock(async () => {
                     assertActive();
-                    await db.withTransactionAsync(async () => {
-                      for (const quota of fresh.quotas) {
-                        await mergeQuota(
-                          db, machine.id, quota,
-                          quotaCollectedAt(quota, fresh.generatedAt, skewMs),
-                          now() + QUOTA_SKEW_TOLERANCE_MS,
-                        );
-                        assertActive();
-                      }
-                    });
+                    await db.withTransactionAsync(() =>
+                      mergeQuotaPage(db, machine.id, fresh, skewMs, now() + QUOTA_SKEW_TOLERANCE_MS, assertActive),
+                    );
                   });
                   publishMirrorChange(db, "quotas");
                 } finally {
@@ -660,18 +737,11 @@ async function pullDirectUnlocked(
             let quotaError: string | null = null;
             await withWriteLock(async () => {
               assertActive();
-              await db.withTransactionAsync(async () => {
-                for (const quota of page.quotas) {
-                  await mergeQuota(
-                    db, machine.id, quota,
-                    quotaCollectedAt(quota, page.generatedAt, skewMs),
-                    now() + QUOTA_SKEW_TOLERANCE_MS,
-                  );
-                  if (quota.status === "error")
-                    quotaError = quota.error ?? "Quota check failed";
-                  assertActive();
-                }
-              });
+              await db.withTransactionAsync(() =>
+                mergeQuotaPage(db, machine.id, page, skewMs, now() + QUOTA_SKEW_TOLERANCE_MS, assertActive),
+              );
+              for (const quota of page.quotas)
+                if (quota.status === "error") quotaError = quota.error ?? "Quota check failed";
             });
             publishMirrorChange(db, "quotas");
             return {
@@ -1064,7 +1134,7 @@ async function pullDirectUnlocked(
             : { count: 0, error: (quotas.reason as Error).message };
         if (events.status === "rejected") {
           const failure = describeFailure(events.reason);
-          await persistDirectError(db, machine.id, failure.error, assertActive);
+          await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
           return {
             ...base,
             ...failure,
@@ -1098,7 +1168,7 @@ async function pullDirectUnlocked(
       } catch (err) {
         assertActive();
         const failure = describeFailure(err);
-        await persistDirectError(db, machine.id, failure.error, assertActive);
+        await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
         return { ...base, ...failure, elapsedMs: now() - started };
       }
     })().then((status) => {
@@ -1123,9 +1193,12 @@ async function persistDirectError(
   id: string,
   error: string | null,
   assertActive: () => void,
+  unreachable = false,
 ) {
   await withWriteLock(async () => {
     assertActive();
+    // A successful ping clears the flag; only a failure to connect sets it.
+    if (unreachable) await kvSetString(db, unreachableKey(id), "1");
     await db.runAsync("update direct_machines set last_error=? where id=?", [
       error,
       id,

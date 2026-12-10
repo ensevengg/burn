@@ -109,3 +109,18 @@ test("a proxy's empty gateway error means the reporter is unreachable, not a bad
   expect(own).not.toBeInstanceOf(LiveUnreachableError);
   expect((own as Error).message).toContain("exporter not found");
 });
+
+test("a body cut off mid-transfer means the reporter is unreachable", async () => {
+  const api = httpLiveApiFor("http://100.64.0.7:8787", (async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"events":['));
+        controller.error(new Error("connection reset"));
+      },
+    });
+    return new Response(body, { status: 200 });
+  }) as unknown as typeof fetch);
+  const err = await api.events(0).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(LiveUnreachableError);
+  expect((err as Error).message).toContain("connection reset");
+});

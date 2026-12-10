@@ -534,11 +534,16 @@ export async function startLiveServer(
     ? null
     : snapshotsFor(config).events.keepWarm(10_000, (message) => console.warn(`[scan] ${message}`));
   const boundPort = server.port ?? port;
+  let stopped = false;
   return {
     hostname,
     port: boundPort,
     url: `http://${hostname}:${boundPort}`,
+    // Idempotent: a second stop would release the shared store's warm
+    // timer twice, leaving it counted cold while its timer still runs.
     stop: () => {
+      if (stopped) return;
+      stopped = true;
       if (sampler) clearInterval(sampler);
       stopWarm?.();
       server.stop(true);
@@ -566,9 +571,12 @@ export async function superviseLiveServer(
     onBound?: (live: LiveServerHandle, tailnet: boolean) => void;
     /** Whether the listener still answers; injectable for tests. */
     selfCheck?: (url: string) => Promise<boolean>;
+    /** Listener factory; injectable for tests. */
+    start?: typeof startLiveServer;
   } = {},
 ): Promise<{ current(): LiveServerHandle; stop(): void }> {
   const detect = options.detect ?? tailscaleIp;
+  const start = options.start ?? startLiveServer;
   const selfCheck = options.selfCheck ?? ((url: string) =>
     fetch(`${url}/ping`, { signal: AbortSignal.timeout(5_000) }).then((res) => res.ok, () => false));
   let failedChecks = 0;
@@ -587,11 +595,15 @@ export async function superviseLiveServer(
     ...(options.port === undefined ? {} : { port: options.port }),
   };
   const first = options.bind ? options.bind : await detect();
-  let live = await startLiveServer(config, { ...base, bind: first ?? "127.0.0.1" });
+  let live = await start(config, { ...base, bind: first ?? "127.0.0.1" });
   options.onBound?.(live, options.bind !== undefined || first !== null);
   if (options.bind) return { current: () => live, stop: () => { live.stop(); release(); } };
   let busy = false;
   let stopped = false;
+  // The listener was stopped for a rebind that then failed to bind (the
+  // adapter was not back yet): nothing is listening, so the next tick binds
+  // again at once instead of waiting out two more failed self-checks.
+  let down = false;
   const watcher = setInterval(() => {
     if (busy) return;
     busy = true;
@@ -599,22 +611,24 @@ export async function superviseLiveServer(
       const address = await detect();
       if (stopped || address === null) return;
       const rebind = address === live.hostname;
-      if (rebind) {
+      if (rebind && !down) {
         // Two misses in a row, so a briefly busy event loop cannot churn it.
         if (await selfCheck(live.url)) { failedChecks = 0; return; }
         if (++failedChecks < 2 || stopped) return;
         console.warn(`[serve] ${live.url} stopped answering — rebinding`);
         // Same address and port: the old listener has to let go first.
         live.stop();
+        down = true;
       }
       failedChecks = 0;
       // Same port on the new address, so a phone that registered this
       // machine by name keeps working.
-      const next = await startLiveServer(config, { ...base, bind: address, port: live.port });
+      const next = await start(config, { ...base, bind: address, port: live.port });
       // Stopped while the new listener was starting: it must not outlive us.
       if (stopped) return next.stop();
       if (!rebind) live.stop();
       live = next;
+      down = false;
       options.onBound?.(live, true);
     })()
       .catch((err) => console.warn(`[serve] could not move to the tailnet address: ${errorText(err)}`))
