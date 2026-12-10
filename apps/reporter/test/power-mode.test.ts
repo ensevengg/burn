@@ -100,6 +100,48 @@ describe("power-profiles-daemon", () => {
       ["powerprofilesctl", "set", "balanced"],
     ]);
   });
+
+  test("the detour is the profile the kernel already runs, so a refused second step changes nothing", async () => {
+    // A hotkey put the kernel on performance; the daemon still says balanced.
+    const root = sysRoot();
+    writeFileSync(join(root, "firmware/acpi/platform_profile"), "performance\n");
+    const calls: string[][] = [];
+    const driver = powerProfilesDaemon(async (command, args) => {
+      calls.push([command, ...args]);
+      if (args[0] === "list") return PPD_LIST;
+      if (args[1] === "balanced") throw new Error("GDBus.Error:org.freedesktop.DBus.Error.AccessDenied");
+      return "";
+    }, root);
+    await expect(driver.set("balanced")).rejects.toMatchObject({ status: 403 });
+    // Never through a profile the machine was not already running.
+    expect(calls.filter((call) => call[1] === "set")).toEqual([
+      ["powerprofilesctl", "set", "performance"],
+      ["powerprofilesctl", "set", "balanced"],
+    ]);
+  });
+
+  test("no detour when the kernel agrees with the daemon or cannot be read", async () => {
+    const sets = async (root: string) => {
+      const calls: string[][] = [];
+      await powerProfilesDaemon(async (command, args) => {
+        calls.push([command, ...args]);
+        return args[0] === "list" ? PPD_LIST : "";
+      }, root).set("balanced");
+      return calls.filter((call) => call[1] === "set");
+    };
+    expect(await sets(sysRoot())).toEqual([["powerprofilesctl", "set", "balanced"]]);
+    expect(await sets(mkdtempSync(join(tmpdir(), "burn-sys-")))).toEqual([["powerprofilesctl", "set", "balanced"]]);
+  });
+
+  test("a failing list still sends the request", async () => {
+    const calls: string[][] = [];
+    await powerProfilesDaemon(async (command, args) => {
+      calls.push([command, ...args]);
+      if (args[0] === "list") throw new Error("timed out");
+      return "";
+    }, sysRoot()).set("performance");
+    expect(calls.at(-1)).toEqual(["powerprofilesctl", "set", "performance"]);
+  });
 });
 
 function sysRoot(): string {
