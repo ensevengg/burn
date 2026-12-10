@@ -28,7 +28,9 @@ export const DEFAULT_REPORTER_PORTS = [8787, 8788, 8789, 8790] as const;
 /** Online peers from `tailscale status --json`; empty when the CLI is absent.
  * Under WSL with mirrored networking Tailscale runs on Windows, so, as for
  * the address (serve.ts `tailscaleIp`), the Windows CLI answers when the
- * distro has no Tailscale of its own. */
+ * distro has no working Tailscale of its own. A distro CLI that answers is
+ * that node's view, even with no peer online; it is never mixed with the
+ * Windows node's. */
 export async function tailscalePeers(
   timeoutMs = 5_000,
   run: typeof spawnRunner = spawnRunner,
@@ -44,9 +46,9 @@ export async function tailscalePeers(
         const ipv4 = peer.TailscaleIPs.find((ip): ip is string => typeof ip === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(ip));
         if (ipv4) addresses.push(ipv4);
       }
-      if (addresses.length > 0) return addresses;
+      return addresses;
     } catch {
-      /* no CLI, or Tailscale is stopped: try the next one */
+      /* no CLI, Tailscale stopped, or unreadable output: try the next one */
     }
   }
   return [];

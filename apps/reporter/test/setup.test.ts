@@ -292,6 +292,19 @@ describe("peer discovery (ADR 0005)", () => {
     expect(asked).toEqual(["tailscale"]);
   });
 
+  test("a distro Tailscale that answers with no peer online is not mixed with the Windows node's view", async () => {
+    const { tailscalePeers } = await import("../src/peers");
+    const asked: string[] = [];
+    const run = async ({ command }: { command: string }) => {
+      asked.push(command);
+      return command === "tailscale"
+        ? { stdout: JSON.stringify({ Peer: {} }), stderr: "" }
+        : { stdout: JSON.stringify({ Peer: { a: { Online: true, TailscaleIPs: ["100.64.0.9"] } } }), stderr: "" };
+    };
+    expect(await tailscalePeers(1_000, run, true)).toEqual([]);
+    expect(asked).toEqual(["tailscale"]);
+  });
+
   test("lists other reporters among the tailnet peers and skips everything else", async () => {
     const { PeerDirectory } = await import("../src/peers");
     const { startLiveServer } = await import("../src/serve");
