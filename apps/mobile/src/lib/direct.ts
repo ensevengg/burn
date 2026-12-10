@@ -117,6 +117,13 @@ export function capabilitiesKey(envId: string): string {
   return `direct_caps_${envId}`;
 }
 
+/** Present while the machine's last pass ended unreachable (its ping or a
+ * request failed to connect). `last_error` also carries quota and health
+ * errors from passes that reached the machine, so it cannot say this. */
+function unreachableKey(envId: string): string {
+  return `direct_unreachable_${envId}`;
+}
+
 function legacyCursorKey(envId: string): string {
   return `direct_since_${envId}`;
 }
@@ -475,6 +482,7 @@ export async function removeDirectMachine(
         digestsKey(environmentId, true),
         reparseKey(environmentId),
         capabilitiesKey(environmentId),
+        unreachableKey(environmentId),
       ])
         await kvDelete(db, key);
       await forgetReconciliation(db, environmentId);
@@ -612,6 +620,8 @@ async function pullDirectUnlocked(
             pingTimeout.cancel();
           }
         };
+        const wasUnreachable =
+          (await db.getFirstAsync("select 1 from kv where key = ?", [unreachableKey(machine.id)])) !== null;
         let ping;
         try {
           ping = await pingWithin(options.pingTimeoutMs ?? 2_500);
@@ -623,7 +633,7 @@ async function pullDirectUnlocked(
           // at once. Timers are real, so the budget uses the real clock.
           if (
             options.continuation ||
-            machine.lastError !== null ||
+            wasUnreachable ||
             probeSignal.aborted ||
             describeFailure(err).state !== "offline"
           )
@@ -674,6 +684,7 @@ async function pullDirectUnlocked(
               [new Date(now()).toISOString(), machine.id],
             );
             await notePinChange(db, machine.id, ping.tokscaleVersion);
+            await kvDelete(db, unreachableKey(machine.id));
             await kvSetString(db, capabilitiesKey(machine.id), JSON.stringify(ping.capabilities ?? []));
             await db.runAsync(
               `update environments set reporter_version=?,tokscale_version=?,export_schema=?,reporting_timezone=?,host_group=coalesce(?,host_group),last_heartbeat_at=? where id=?`,
@@ -1123,7 +1134,7 @@ async function pullDirectUnlocked(
             : { count: 0, error: (quotas.reason as Error).message };
         if (events.status === "rejected") {
           const failure = describeFailure(events.reason);
-          await persistDirectError(db, machine.id, failure.error, assertActive);
+          await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
           return {
             ...base,
             ...failure,
@@ -1157,7 +1168,7 @@ async function pullDirectUnlocked(
       } catch (err) {
         assertActive();
         const failure = describeFailure(err);
-        await persistDirectError(db, machine.id, failure.error, assertActive);
+        await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
         return { ...base, ...failure, elapsedMs: now() - started };
       }
     })().then((status) => {
@@ -1182,9 +1193,12 @@ async function persistDirectError(
   id: string,
   error: string | null,
   assertActive: () => void,
+  unreachable = false,
 ) {
   await withWriteLock(async () => {
     assertActive();
+    // A successful ping clears the flag; only a failure to connect sets it.
+    if (unreachable) await kvSetString(db, unreachableKey(id), "1");
     await db.runAsync("update direct_machines set last_error=? where id=?", [
       error,
       id,

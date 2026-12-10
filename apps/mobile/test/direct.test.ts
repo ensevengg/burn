@@ -1841,7 +1841,7 @@ describe("first pull after the phone wakes", () => {
     const fx = mirrorFixture();
     const machine = waking(0);
     await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
-    // Fails at once three times (VPN not up, then a proxy's 502), then answers.
+    // Fails at once four times (VPN not up, then a proxy's 502), then answers.
     const wake = waking(4);
     const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => wake.api, ...fast });
     expect(status!.state).toBe("live");
@@ -1860,6 +1860,40 @@ describe("first pull after the phone wakes", () => {
     // ...but once marked unreachable, the next pass settles on one ping.
     expect((await pullDirectFromMachines(fx.db, { apiFor: () => down.api, ...fast }))[0]!.state).toBe("offline");
     expect(down.pings()).toBe(firstPass + 1);
+  });
+
+  test("a quota error on the last pass does not count as unreachable", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    // The machine answers, but its quota check fails (no quotas configured).
+    const [first] = await pullDirectFromMachines(fx.db, { apiFor: () => machine.api, ...fast });
+    expect(first!.state).toBe("live");
+    expect(first!.quotaError).not.toBeNull();
+    expect((await listDirectMachines(fx.db))[0]!.lastError).not.toBeNull();
+    const wake = waking(2);
+    expect((await pullDirectFromMachines(fx.db, { apiFor: () => wake.api, ...fast }))[0]!.state).toBe("live");
+    expect(wake.pings()).toBe(3);
+  });
+
+  test("a first ping that hangs until its timeout is retried", async () => {
+    const fx = mirrorFixture();
+    const machine = waking(0);
+    await addDirectMachine(fx.db, "http://win:8787", { apiFor: () => machine.api });
+    let pings = 0;
+    const hanging: LiveApi = {
+      ...machine.api,
+      ping: (signal) => {
+        if (++pings > 1) return machine.api.ping(signal);
+        // The tailnet path is not up yet: the request never answers.
+        return new Promise((_, reject) =>
+          signal?.addEventListener("abort", () => reject(new LiveUnreachableError("timed out")), { once: true }),
+        );
+      },
+    };
+    const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => hanging, pingTimeoutMs: 20, ...fast });
+    expect(status!.state).toBe("live");
+    expect(pings).toBe(2);
   });
 
   test("a malformed answer is not retried", async () => {
