@@ -54,6 +54,7 @@ export function useSetKeepAwake(machine: ControlledMachine) {
       if (previous)
         queryClient.setQueryData<KeepAwakeState>(key, {
           ...previous,
+          generatedAt: new Date().toISOString(),
           until: minutes === 0 ? null : new Date(Date.now() + minutes * 60_000).toISOString(),
         });
       return { previous };

@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import Svg, { Circle, Path } from "react-native-svg";
-import { HOLD_CHOICES, holdChoiceLabel, holdLeft } from "../lib/keep-awake-meta";
+import { HOLD_CHOICES, holdChoiceLabel, holdLeft, localDeadline } from "../lib/keep-awake-meta";
 import { useKeepAwake, useSetKeepAwake } from "../lib/keep-awake";
 import type { ControlledMachine } from "../lib/power-mode";
 import { controlFailure } from "../lib/power-mode-meta";
@@ -61,7 +61,7 @@ export function KeepAwakePanel({
     return () => clearTimeout(timer);
   }, [failure]);
 
-  const untilMs = state.data?.until ? Date.parse(state.data.until) : null;
+  const untilMs = localDeadline(state.data, state.dataUpdatedAt);
   const left = holdLeft(untilMs, now);
   const awake = left !== null;
   const ink = useTweenedColor(awake ? C.ok : C.muted);
