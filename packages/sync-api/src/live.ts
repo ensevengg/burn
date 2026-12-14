@@ -14,7 +14,7 @@ import {
   identity,
 } from "./validation";
 import type { MachineEventInput, MachineQuotaInput, MachineMetricInput } from "./payloads";
-import type { OsKind } from "./types";
+import { UNPRICED_SAVINGS, type OsKind } from "./types";
 import {
   CONTROL_HEADER,
   POWER_MODE_PATH,
@@ -83,6 +83,10 @@ export interface LivePeersPage {
 
 /** Capability name a reporter advertises when it serves /live/digests. */
 export const DAY_DIGESTS_CAPABILITY = "day-digests";
+
+/** Advertised while the served event rows carry `cacheSavings`, which needs a
+ * burn-events build that exports them. */
+export const CACHE_SAVINGS_CAPABILITY = "cache-savings";
 export const DAY_MS = 86_400_000;
 
 /**
@@ -353,6 +357,14 @@ export function parseLiveEventsPage(raw: unknown): LiveEventsPage {
         ["unknown", "provider_reported", "estimated"],
         where("costSource"),
       ),
+      ...(e.cacheSavings === undefined
+        ? {}
+        : {
+            cacheSavings:
+              e.cacheSavings === UNPRICED_SAVINGS
+                ? UNPRICED_SAVINGS
+                : expectDecimalString(e.cacheSavings, where("cacheSavings")),
+          }),
       costIsComplete: boolean(e.costIsComplete, where("costIsComplete")),
       modelAttributionConflicted: boolean(
         e.modelAttributionConflicted,

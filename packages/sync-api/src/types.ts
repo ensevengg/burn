@@ -7,6 +7,9 @@
 
 export type OsKind = "windows" | "wsl" | "linux" | "macos";
 export type CostSource = "unknown" | "provider_reported" | "estimated";
+/** `cacheSavings` of a row that used the cache but has no API rate to compare
+ * against: local and free models, or a model the price catalogs don't know. */
+export const UNPRICED_SAVINGS = "unpriced";
 
 export interface EnvironmentInfo {
   id: string;
@@ -52,6 +55,10 @@ export interface UsageEvent {
   /** Decimal string, e.g. "0.012345". */
   cost: string;
   costSource: CostSource;
+  /** What prompt caching saved at API rates, net of cache-write premiums (so a
+   * cache fill can be negative): a decimal string, or UNPRICED_SAVINGS.
+   * Absent when the machine's exporter predates it; never read that as $0. */
+  cacheSavings?: string;
   /** false = pricing incomplete — never render as "$0/free". */
   costIsComplete: boolean;
   modelAttributionConflicted: boolean;

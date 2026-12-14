@@ -8,6 +8,7 @@ import { MachineSnapshots, QuotaSnapshots, snapshotDayDigests, snapshotsFor } fr
  * storage. The one write is the opt-in power-mode control (ADR 0004). */
 import {
   CONTROL_HEADER,
+  CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
   EVENT_EXPORT_SCHEMA,
   PEER_DISCOVERY_CAPABILITY,
@@ -227,6 +228,8 @@ export function createLiveFetch(
       protocol: 1 as const,
       capabilities: [
         "paged-events", "content-hash", "machine-metrics", "newest-first-pages", DAY_DIGESTS_CAPABILITY,
+        // Read off the rows: an older burn-events build does not export it.
+        ...(snapshots.peek()?.events[0]?.cacheSavings !== undefined ? [CACHE_SAVINGS_CAPABILITY] : []),
         ...(deps.peers ? [PEER_DISCOVERY_CAPABILITY] : []),
         ...controls,
       ],

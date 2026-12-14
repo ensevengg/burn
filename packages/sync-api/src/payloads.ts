@@ -23,6 +23,8 @@ export interface MachineEventInput {
   /** Decimal string — never a float on the wire. */
   cost: string;
   costSource: "unknown" | "provider_reported" | "estimated";
+  /** Decimal string or UNPRICED_SAVINGS; absent from older exporters. */
+  cacheSavings?: string;
   costIsComplete: boolean;
   modelAttributionConflicted: boolean;
   parserVersion: string;

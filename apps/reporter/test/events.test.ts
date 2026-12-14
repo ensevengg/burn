@@ -67,6 +67,15 @@ describe("machine payload mapping", () => {
     expect(inputs[5]!.costIsComplete).toBe(false);
   });
 
+  test("cache savings keep priced, unpriced and not-reported apart", () => {
+    const savings = (over: object) => exportRowsToMachineInputs([{ ...rows[0]!, ...over }], TOKSCALE_PIN)[0]!;
+    expect(savings({ cache_savings: 0.36 }).cacheSavings).toBe("0.360000");
+    expect(savings({ cache_savings: -0.1 }).cacheSavings).toBe("-0.100000");
+    expect(savings({ cache_savings: null }).cacheSavings).toBe("unpriced");
+    // An older exporter's rows stay byte-identical, so nothing re-syncs.
+    expect("cacheSavings" in savings({})).toBe(false);
+  });
+
   test("decimal string costs pass through the D8 conversion", () => {
     const inputs = exportRowsToMachineInputs(rows, TOKSCALE_PIN);
     expect(inputs[5]!.cost).toBe("0.010000");
