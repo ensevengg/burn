@@ -4,7 +4,7 @@
  * are computed in the reporting timezone (D8). Shared window reads and
  * cooperative reducers keep large histories from monopolizing the UI thread.
  */
-import { NO_QUOTA_ACCOUNT } from "@burn/sync-api";
+import { NO_QUOTA_ACCOUNT, UNPRICED_SAVINGS } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { bucketKey, bucketLabel, type Granularity } from "../lib/format";
 import { createYieldBudget, runCooperatively, runImmediately } from "../lib/cooperative";
@@ -312,22 +312,32 @@ export function computeGranularityMax(
   return max;
 }
 
-/**
- * Cache savings: what the cache-read discount saved vs paying uncached input
- * prices. Null when no price reference is loaded (machine pricing payload is a
- * spec'd follow-up — AGENTS.md).
- */
-export function computeCacheSavings(
-  events: EventRow[],
-  prices: Record<string, { input: number; cacheRead: number }>,
-): number {
-  let savings = 0;
-  for (const e of events) {
-    const price = prices[e.modelId];
-    if (price === undefined) continue;
-    savings += (e.cacheReadTokens / 1e6) * Math.max(0, price.input - price.cacheRead);
-  }
-  return savings;
+export interface CacheSavings {
+  /** Net USD saved, over the tokens that have an API rate. */
+  usd: number;
+  /** Share of cached tokens with no API rate (local, free or unknown models,
+   * or a machine whose reporter does not send savings yet). */
+  unpricedShare: number;
+}
+
+/** Cache savings as the machines priced them, message by message. Null when no
+ * machine has reported any, which is not the same as having saved nothing. */
+export async function queryCacheSavings(
+  db: SQLiteDatabase,
+  fromMs: number,
+  toMs: number,
+): Promise<CacheSavings | null> {
+  const row = await db.getFirstAsync<{ reported: number; usd: number; cached: number; unpriced: number }>(
+    `select count(cache_savings) as reported,
+            total(case when cache_savings <> ? then cast(cache_savings as real) end) as usd,
+            total(cache_read_tokens + cache_write_tokens) as cached,
+            total(case when cache_savings is null or cache_savings = ?
+                       then cache_read_tokens + cache_write_tokens end) as unpriced
+       from usage_events where occurred_at_ms >= ? and occurred_at_ms < ?`,
+    [UNPRICED_SAVINGS, UNPRICED_SAVINGS, fromMs, toMs],
+  );
+  if (!row || row.reported === 0) return null;
+  return { usd: row.usd, unpricedShare: row.cached === 0 ? 0 : row.unpriced / row.cached };
 }
 
 export function buildSeries(
@@ -622,8 +632,8 @@ export interface WindowOverview {
   sessions: number;
   series: SeriesBucket[];
   byClient: ClientShare[];
-  /** Null when no model price reference exists (machine pricing payload pending). */
-  cacheSavings: number | null;
+  /** Null until a machine reports savings. */
+  cacheSavings: CacheSavings | null;
 }
 
 /** Everything the restructured dashboard headline/strip/table needs, per window. */
@@ -667,16 +677,7 @@ export async function queryWindowOverview(
     .map(([key, value]) => ({ key, tokens: value.tokens, cost: value.cost, sessions: value.sessions.size }))
     .sort((a, b) => (metric === "cost" ? b.cost - a.cost : b.tokens - a.tokens));
 
-  const priceRows = await db.getAllAsync<{
-    model_id: string;
-    input_cost_per_m: number;
-    cache_read_cost_per_m: number;
-  }>("select model_id, input_cost_per_m, cache_read_cost_per_m from model_prices");
-  const prices: Record<string, { input: number; cacheRead: number }> = {};
-  for (const row of priceRows) {
-    prices[row.model_id] = { input: row.input_cost_per_m, cacheRead: row.cache_read_cost_per_m };
-  }
-  const cacheSavings = priceRows.length === 0 ? null : computeCacheSavings(events, prices);
+  const cacheSavings = await queryCacheSavings(db, usageWindowStart(days, now), now + DAY_MS);
 
   return { totals, sessions: sessionKeys.size, series, byClient, cacheSavings };
 }

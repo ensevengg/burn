@@ -3,7 +3,7 @@ import { machineMetricId, quotaMirrorKey, TOKSCALE_PIN } from "@burn/sync-api";
 import { invalidateEventCache } from "../data/repository";
 import { kvSet, wipeForReseed, type SQLiteDatabase } from "./db";
 import { withWriteLock } from "./writelock";
-import { generateDemoDataset, MODELS } from "../data/demo-generator";
+import { generateDemoDataset } from "../data/demo-generator";
 
 /** Demo data is generator-controlled, so literal interpolation is safe here. */
 function sqlStr(value: string | null): string {
@@ -53,14 +53,14 @@ async function seedDemoDataUnlocked(db: SQLiteDatabase): Promise<void> {
       const chunk = dataset.events.slice(i, i + chunkSize);
       const rows = chunk.map((e) => {
         const env = envId[e.environmentSlug] ?? e.environmentSlug;
-        return `(${sqlStr(e.eventId)}, ${sqlStr(env)}, ${sqlStr(e.client)}, ${sqlStr(e.providerId)}, ${sqlStr(e.modelId)}, ${sqlStr(e.sessionId)}, ${sqlStr(e.sessionTitle)}, ${sqlStr(e.workspaceKey)}, ${sqlStr(e.workspaceLabel)}, ${sqlStr(e.agent)}, ${e.occurredAtMs}, ${e.sourceOffsetMinutes}, ${sqlStr(e.sourceTimezone)}, ${sqlStr(e.sourceLocalDate)}, ${e.inputTokens}, ${e.outputTokens}, ${e.cacheReadTokens}, ${e.cacheWriteTokens}, ${e.reasoningTokens}, ${e.messageCount}, ${e.isTurnStart ? 1 : 0}, ${e.durationMs}, ${sqlNum(e.cost)}, ${sqlStr(e.costSource)}, ${e.costIsComplete ? 1 : 0}, ${e.modelAttributionConflicted ? 1 : 0}, ${sqlStr(e.parserVersion)})`;
+        return `(${sqlStr(e.eventId)}, ${sqlStr(env)}, ${sqlStr(e.client)}, ${sqlStr(e.providerId)}, ${sqlStr(e.modelId)}, ${sqlStr(e.sessionId)}, ${sqlStr(e.sessionTitle)}, ${sqlStr(e.workspaceKey)}, ${sqlStr(e.workspaceLabel)}, ${sqlStr(e.agent)}, ${e.occurredAtMs}, ${e.sourceOffsetMinutes}, ${sqlStr(e.sourceTimezone)}, ${sqlStr(e.sourceLocalDate)}, ${e.inputTokens}, ${e.outputTokens}, ${e.cacheReadTokens}, ${e.cacheWriteTokens}, ${e.reasoningTokens}, ${e.messageCount}, ${e.isTurnStart ? 1 : 0}, ${e.durationMs}, ${sqlNum(e.cost)}, ${sqlStr(e.costSource)}, ${sqlStr(e.cacheSavings)}, ${e.costIsComplete ? 1 : 0}, ${e.modelAttributionConflicted ? 1 : 0}, ${sqlStr(e.parserVersion)})`;
       });
       await db.execAsync(
         `insert or replace into usage_events
            (event_id, environment_id, client, provider_id, model_id, session_id, session_title,
             workspace_key, workspace_label, agent, occurred_at_ms, source_offset_minutes, source_timezone,
             source_local_date, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-            reasoning_tokens, message_count, is_turn_start, duration_ms, cost, cost_source,
+            reasoning_tokens, message_count, is_turn_start, duration_ms, cost, cost_source, cache_savings,
             cost_is_complete, model_attribution_conflicted, parser_version)
          values ${rows.join(",")};`,
       );
@@ -89,27 +89,6 @@ async function seedDemoDataUnlocked(db: SQLiteDatabase): Promise<void> {
           quota.error,
           new Date(dataset.now - quota.ageMinutes * 60_000).toISOString(),
         ],
-      );
-    }
-
-    // Unique-model price list (USD per million tokens) — cache savings math.
-    // Already inside the seed transaction: no nested withTransactionAsync here
-    // (expo-sqlite rejects nested transactions).
-    const prices: Record<
-      string,
-      { input: number; output: number; cacheRead: number }
-    > = {};
-    for (const model of MODELS) {
-      prices[model.modelId] = {
-        input: model.input,
-        output: model.output,
-        cacheRead: model.cacheRead,
-      };
-    }
-    for (const [modelId, price] of Object.entries(prices)) {
-      await db.runAsync(
-        "insert or replace into model_prices (model_id, input_cost_per_m, cache_read_cost_per_m, output_cost_per_m) values (?, ?, ?, ?)",
-        [modelId, price.input, price.cacheRead, price.output],
       );
     }
 

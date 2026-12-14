@@ -5,7 +5,7 @@
  * the mobile mirror seed writer.
  */
 
-import { TOKSCALE_PIN } from "@burn/sync-api";
+import { TOKSCALE_PIN, UNPRICED_SAVINGS } from "@burn/sync-api";
 
 export interface DemoEvent {
   eventId: string;
@@ -31,7 +31,8 @@ export interface DemoEvent {
   isTurnStart: boolean;
   durationMs: number;
   cost: string;
-  costSource: "provider_reported" | "estimated";
+  costSource: "unknown" | "provider_reported" | "estimated";
+  cacheSavings: string;
   costIsComplete: boolean;
   modelAttributionConflicted: boolean;
   parserVersion: string;
@@ -69,8 +70,6 @@ export interface DemoDataset {
   environments: DemoEnvironment[];
   events: DemoEvent[];
   quotas: DemoQuota[];
-  /** USD per million tokens, per unique model — powers cache savings. */
-  prices: Record<string, { input: number; output: number; cacheRead: number }>;
   metrics: DemoMachineMetric[];
 }
 
@@ -123,6 +122,8 @@ export const MODELS: ModelSpec[] = [
   { client: "opencode", providerId: "zai", modelId: "glm-4.7", input: 0.6, output: 2.2, cacheRead: 0.11, cacheWrite: 0.11, providerReportedChance: 0 },
   { client: "opencode", providerId: "openai", modelId: "gpt-5.2-mini", input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0, providerReportedChance: 0 },
   { client: "opencode", providerId: "openrouter", modelId: "kimi-k2.5", input: 0.6, output: 2.5, cacheRead: 0.12, cacheWrite: 0.12, providerReportedChance: 0 },
+  // A local model: no API rate, so its cost and cache savings stay unpriced.
+  { client: "opencode", providerId: "lmstudio", modelId: "qwen3-coder-30b", input: 0, output: 0, cacheRead: 0, cacheWrite: 0, providerReportedChance: 0 },
 ];
 
 const ENVIRONMENTS: DemoEnvironment[] = [
@@ -208,10 +209,16 @@ export function generateDemoDataset(now = Date.now()): DemoDataset {
               cacheRead * model.cacheRead +
               cacheWrite * model.cacheWrite) /
             million;
+          const priced = model.input > 0;
+          // Same definition as burn-events: cached tokens at the input rate,
+          // minus what they cost as cache reads and writes.
+          const cacheSavings =
+            (cacheRead * (model.input - model.cacheRead) + cacheWrite * (model.input - model.cacheWrite)) / million;
           const isTurnStart = m > 0 && m % 6 === 0;
           const revision = revisions[env.slug]!;
           const durationMs = 2_000 + Math.floor(rand() * 88_000);
-          const costSource = rand() < model.providerReportedChance ? "provider_reported" : "estimated";
+          const reported = rand() < model.providerReportedChance;
+          const costSource = !priced ? "unknown" : reported ? "provider_reported" : "estimated";
 
           // Today's work hours may not have happened yet. Only the row is
           // skipped: every draw above is made either way, so the rest of the
@@ -241,7 +248,8 @@ export function generateDemoDataset(now = Date.now()): DemoDataset {
             durationMs,
             cost: cost.toFixed(6),
             costSource,
-            costIsComplete: true,
+            cacheSavings: priced ? cacheSavings.toFixed(6) : UNPRICED_SAVINGS,
+            costIsComplete: priced,
             modelAttributionConflicted: false,
             parserVersion: `tokscale-${TOKSCALE_PIN}`,
             dedupKey: `v1:${model.client}:${sessionId}:${cursorMs}:${m}`,
@@ -260,16 +268,6 @@ export function generateDemoDataset(now = Date.now()): DemoDataset {
     { environmentSlug: "windows", provider: "Codex", accountKey: "acct_9f2c1e", accountLabel: "Personal (Plus)", plan: "chatgpt_plus", metric: "session_5h", usedPercent: 41.0, remainingPercent: 59.0, remainingLabel: "resets in 2h 30m", resetsAt: null, status: "ok", error: null, ageMinutes: 37 },
     { environmentSlug: "wsl", provider: "Codex", accountKey: "acct_9f2c1e", accountLabel: "Personal (Plus)", plan: "chatgpt_plus", metric: "session_5h", usedPercent: 52.8, remainingPercent: 47.2, remainingLabel: "resets in 3h 05m", resetsAt: null, status: "ok", error: null, ageMinutes: 61 },
   ];
-
-  // Unique-model price list (USD per million tokens) — cache savings math.
-  const prices: Record<string, { input: number; output: number; cacheRead: number }> = {};
-  for (const model of MODELS) {
-    prices[model.modelId] = {
-      input: model.input,
-      output: model.output,
-      cacheRead: model.cacheRead,
-    };
-  }
 
   const metrics: DemoMachineMetric[] = [];
   for (const env of ENVIRONMENTS.filter((environment) => environment.osKind !== "wsl")) {
@@ -294,5 +292,5 @@ export function generateDemoDataset(now = Date.now()): DemoDataset {
     }
   }
 
-  return { now, environments: ENVIRONMENTS, events, quotas, prices, metrics };
+  return { now, environments: ENVIRONMENTS, events, quotas, metrics };
 }
