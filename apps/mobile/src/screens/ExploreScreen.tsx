@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useState } from "react";
 import { Animated, LayoutAnimation, StyleSheet, Text, View } from "react-native";
 import { useClientsQuery, useModelsQuery, useSessionsQuery, useWorkspacesQuery } from "../data/queries";
-import { formatCost, formatPercent, formatRelative, formatTokens } from "../lib/format";
+import { formatCost, formatPercent, formatRelative, formatTokens, formatUnpriced } from "../lib/format";
 import { humanize } from "../lib/labels";
 import { useTheme } from "../lib/theme-context";
 import { gutter, hairline, radius, spacing, type } from "../theme";
@@ -189,11 +189,13 @@ const BreakdownItem = memo(function BreakdownItem({
     { key: "Output", value: row.outputTokens },
     { key: "Reasoning", value: row.reasoningTokens },
   ];
+  // Local models have no API rate on any row; "$0" would read as free.
+  const costFormat = row.cost === 0 && row.costCoverage === 0 ? formatUnpriced : formatCost;
   return (
     <PressableScale
       scaleTo={0.985}
       accessibilityRole="button"
-      accessibilityLabel={`${humanize(row.title)}, ${modelMode ? formatTokens(processed) : formatCost(row.cost)}`}
+      accessibilityLabel={`${humanize(row.title)}, ${modelMode ? formatTokens(processed) : costFormat(row.cost)}`}
       accessibilityState={{ expanded: open }}
       onPress={() => onToggle(row.key)}
       style={[styles.item, index > 0 && { borderTopWidth: hairline, borderTopColor: C.border }]}
@@ -211,12 +213,12 @@ const BreakdownItem = memo(function BreakdownItem({
         <View style={{ alignItems: "flex-end" }}>
           <TweenText
             value={primary}
-            format={modelMode ? formatTokens : formatCost}
+            format={modelMode ? formatTokens : costFormat}
             style={[styles.value, { color: C.text }]}
           />
           <TweenText
             value={modelMode ? row.cost : processed}
-            format={modelMode ? formatCost : formatTok}
+            format={modelMode ? costFormat : formatTok}
             style={[type.muted, { color: C.faint, marginTop: 1, fontVariant: ["tabular-nums"] }]}
           />
         </View>
