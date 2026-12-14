@@ -3,7 +3,7 @@
 //! Calls tokscale-core's public unified-message pipeline (the same entry the
 //! tokscale TUI uses) and writes one JSON object per line to stdout: the
 //! already-normalized, priced `UnifiedMessage` plus burn's timezone evidence
-//! (`source_offset_minutes`, `source_timezone`). Everything else is the
+//! (`source_offset_minutes`, `source_timezone`) and `cache_savings`. Everything else is the
 //! upstream serde shape on purpose — when the intended upstream
 //! `tokscale events --jsonl` export lands, burn's reporter parses it with the
 //! same schema and this binary becomes disposable.
@@ -42,20 +42,67 @@ struct ExportRow<'a> {
     msg: &'a UnifiedMessage,
     source_offset_minutes: i32,
     source_timezone: Option<String>,
+    /// USD this message's prompt caching saved; null when it has no API rate.
+    cache_savings: Option<f64>,
+}
+
+/// What prompt caching saved on one message at API rates: the same request
+/// with every cached token (read or written) billed as ordinary input, minus
+/// its estimate as it happened. Net of cache-write premiums, so a message that
+/// only fills the cache is negative. Both sides go through tokscale's own
+/// estimate, so aliases, tiers and service-tier multipliers agree with `cost`.
+///
+/// `None` means there is no rate to compare against: local and free models, a
+/// model the catalogs don't know, a row without a published cache rate, or
+/// conflicting model evidence. Never reported as zero savings.
+fn cache_savings(pricing: &PricingService, msg: &UnifiedMessage) -> Option<f64> {
+    let cached = msg.tokens.cache_read.max(0) + msg.tokens.cache_write.max(0);
+    if cached == 0 {
+        return Some(0.0);
+    }
+    if msg.model_attribution_conflicted {
+        return None;
+    }
+    let actual = pricing.estimate_message(msg);
+    let mut uncached = msg.clone();
+    uncached.tokens.input = msg.tokens.input.max(0).saturating_add(cached);
+    uncached.tokens.cache_read = 0;
+    uncached.tokens.cache_write = 0;
+    uncached.tokens.cache_write_1h = 0;
+    let full = pricing.estimate_message(&uncached);
+    // Both sides must come from the same price row. `coverage` is not the test
+    // here: it is tokscale's stricter leaderboard gate, and also rejects rows
+    // whose estimate burn already shows as the message's cost.
+    let (Some(row), Some(full_row)) = (&actual.selected, &full.selected) else {
+        return None;
+    };
+    let published = |rate: Option<f64>| rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0);
+    let rates = &row.pricing;
+    // An unpublished cache rate is estimated as free, which would count the
+    // whole input price as saved.
+    let comparable = row.source == full_row.source
+        && row.matched_key == full_row.matched_key
+        && full.cost > 0.0
+        && rates.input_cost_per_token.is_some_and(|rate| rate.is_finite() && rate > 0.0)
+        && (msg.tokens.cache_read <= 0 || published(rates.cache_read_input_token_cost))
+        && (msg.tokens.cache_write <= 0
+            || published(rates.cache_creation_input_token_cost)
+            || published(rates.cache_creation_input_token_cost_above_1hr));
+    comparable.then_some(full.cost - actual.cost)
 }
 
 #[derive(Serialize)]
 struct Capabilities<'a> {
     protocol: u8,
     tokscale_version: &'a str,
-    capabilities: [&'a str; 1],
+    capabilities: [&'a str; 2],
 }
 
 fn capabilities() -> Capabilities<'static> {
     Capabilities {
         protocol: 2,
         tokscale_version: env!("CARGO_PKG_VERSION"),
-        capabilities: ["fingerprint-v1"],
+        capabilities: ["fingerprint-v1", "cache-savings-v1"],
     }
 }
 
@@ -227,6 +274,7 @@ async fn run(since_ms: Option<i64>) -> Result<(), String> {
             msg,
             source_offset_minutes,
             source_timezone: zone.clone(),
+            cache_savings: cache_savings(&pricing, msg),
         };
         serde_json::to_writer(&mut out, &row).map_err(|e| format!("serialize: {e}"))?;
         out.write_all(b"\n").map_err(|e| format!("write: {e}"))?;
@@ -328,10 +376,11 @@ fn fingerprint_paths(paths: &[PathBuf]) -> Result<String, String> {
     expanded.dedup();
 
     let mut hash = Sha256::new();
+    // The version is bumped when the export itself gains or changes a field.
     // A parser pin or timezone change can alter normalized output with no
     // transcript metadata change. Keep those inputs in the generation so a
     // phone never suppresses the required correction scan.
-    hash.update(b"burn-source-fingerprint-v1");
+    hash.update(b"burn-source-fingerprint-v2");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(
         iana_time_zone::get_timezone()
@@ -377,7 +426,10 @@ fn load_scanner_settings() -> ScannerSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{capabilities, config_sources, fingerprint_paths};
+    use super::{cache_savings, capabilities, config_sources, fingerprint_paths};
+    use std::collections::HashMap;
+    use tokscale_core::pricing::{ModelPricing, PricingService};
+    use tokscale_core::{TokenBreakdown, UnifiedMessage};
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -435,5 +487,69 @@ mod tests {
         let value = serde_json::to_value(capabilities()).unwrap();
         assert_eq!(value["protocol"], 2);
         assert_eq!(value["capabilities"][0], "fingerprint-v1");
+        assert_eq!(value["capabilities"][1], "cache-savings-v1");
+    }
+
+    /// USD per million tokens; None is a rate the catalog does not publish.
+    fn rates(input: f64, read: Option<f64>, write: Option<f64>) -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(input / 1e6),
+            output_cost_per_token: Some(10.0 / 1e6),
+            cache_read_input_token_cost: read.map(|rate| rate / 1e6),
+            cache_creation_input_token_cost: write.map(|rate| rate / 1e6),
+            ..Default::default()
+        }
+    }
+
+    fn savings(model: &str, cache_read: i64, cache_write: i64) -> Option<f64> {
+        let service = PricingService::new(
+            HashMap::from([
+                ("acme/cached".to_string(), rates(4.0, Some(0.4), Some(5.0))),
+                ("acme/free".to_string(), rates(0.0, Some(0.0), Some(0.0))),
+                ("acme/no-cache-rate".to_string(), rates(4.0, None, None)),
+            ]),
+            HashMap::new(),
+        );
+        let msg = UnifiedMessage::new(
+            "opencode",
+            model,
+            "acme",
+            "session",
+            1_790_000_000_000,
+            TokenBreakdown {
+                input: 1_000,
+                output: 500,
+                cache_read,
+                cache_write,
+                cache_write_1h: 0,
+                reasoning: 0,
+            },
+            0.0,
+        );
+        cache_savings(&service, &msg)
+    }
+
+    fn close(actual: Option<f64>, expected: f64) {
+        let actual = actual.expect("priced");
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn cache_savings_compare_cached_tokens_with_the_full_input_rate() {
+        // 100k reads at $0.40/M instead of $4/M.
+        close(savings("cached", 100_000, 0), 0.36);
+        // Writing costs a premium over plain input, so a fill alone is a loss.
+        close(savings("cached", 0, 100_000), -0.1);
+        close(savings("cached", 100_000, 100_000), 0.26);
+        close(savings("cached", 0, 0), 0.0);
+    }
+
+    #[test]
+    fn cache_savings_are_unpriced_rather_than_zero_without_a_rate() {
+        assert_eq!(savings("free", 100_000, 0), None);
+        assert_eq!(savings("no-cache-rate", 100_000, 0), None);
+        assert_eq!(savings("my-local-finetune", 100_000, 0), None);
+        // Nothing was cached, so nothing needs a rate.
+        close(savings("my-local-finetune", 0, 0), 0.0);
     }
 }
