@@ -1,0 +1,39 @@
+name: exporter
+
+# Builds and tests burn-events when it or the tokscale pin changes, which
+# includes Renovate's weekly pin bump (D2): the exporter must still compile
+# against the new tokscale-core and keep its lockfile. Compiling tokscale-core
+# is slow, so other changes skip this.
+on:
+  pull_request:
+    paths:
+      - "crates/burn-events/**"
+      - "packages/sync-api/src/version.ts"
+      - ".github/workflows/exporter.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/burn-events/**"
+      - "packages/sync-api/src/version.ts"
+      - ".github/workflows/exporter.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exporter-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/burn-events
+      - name: Test
+        working-directory: crates/burn-events
+        run: cargo test --locked
