@@ -13,6 +13,7 @@ import {
  * scan-start cursors, atomically commits page continuation, and periodically
  * reconciles full history to pick up old parser/pricing corrections. */
 import {
+  CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
   LIVE_OVERLAP_MS,
   earliestChangedDayMs,
@@ -206,6 +207,13 @@ async function mergeQuotaPage(
  * completes. */
 function reparseKey(envId: string): string {
   return `direct_reparse_${envId}`;
+}
+
+/** Set once this machine's whole history has been pulled with cache savings
+ * included. Rows cached before the phone or the reporter knew the field lack
+ * it, and neither the daily digests nor an unchanged content hash reveal that. */
+function savingsKey(envId: string): string {
+  return `direct_savings_${envId}`;
 }
 
 /** Event rows name their parser `tokscale-<pin>`; /ping reports the bare pin. */
@@ -481,6 +489,7 @@ export async function removeDirectMachine(
         digestsKey(environmentId),
         digestsKey(environmentId, true),
         reparseKey(environmentId),
+        savingsKey(environmentId),
         capabilitiesKey(environmentId),
         unreachableKey(environmentId),
       ])
@@ -827,7 +836,14 @@ async function pullDirectUnlocked(
             contentHash?: string;
             reconciliation: boolean;
             parserVersion?: string;
+            savings?: boolean;
           } | null = progressRaw ? JSON.parse(progressRaw) : null;
+          // Rows cached without cache savings need one pass over everything,
+          // including days whose digests and hashes look settled. Progress
+          // from a pass that began before that does not count towards it.
+          const savingsBackfill =
+            (ping.capabilities?.includes(CACHE_SAVINGS_CAPABILITY) ?? false) &&
+            (await kvGetNumber(db, savingsKey(machine.id))) === null;
           // After a pin change only a completed reconciliation retires re-keyed
           // rows. Full history covers any unfinished incremental window, so
           // that window restarts as the reconciliation instead of finishing
@@ -840,6 +856,7 @@ async function pullDirectUnlocked(
             (reparse &&
               (saved?.reconciliation === false ||
                 (saved?.parserVersion !== undefined && saved.parserVersion !== pinParser(pendingPin)))) ||
+            (savingsBackfill && saved?.savings !== true) ||
             (rolledBack && saved?.reconciliation === false)
               ? null
               : saved;
@@ -851,6 +868,7 @@ async function pullDirectUnlocked(
             progress?.reconciliation ??
             (options.full === true ||
               reparse ||
+              savingsBackfill ||
               rolledBack ||
               stored === null ||
               lastFull === null ||
@@ -860,8 +878,8 @@ async function pullDirectUnlocked(
           // touched. The machine lists a digest per UTC day; the days this
           // phone already holds at the same digest are skipped by starting
           // the window at the earliest day that differs. An explicit full
-          // refresh, a parser change, a clock rollback and a first sync still
-          // start from zero. The digests are fetched either way, to be kept
+          // refresh, a parser change, a savings backfill, a clock rollback and
+          // a first sync still start from zero. The digests are fetched either way, to be kept
           // once this reconciliation completes.
           let digestSince: number | null = null;
           if (
@@ -880,7 +898,7 @@ async function pullDirectUnlocked(
                 ])
               )?.value;
               const held: Record<string, string> | null = heldRaw ? JSON.parse(heldRaw) : null;
-              if (!options.full && !reparse && !rolledBack && stored !== null && held !== null)
+              if (!options.full && !reparse && !savingsBackfill && !rolledBack && stored !== null && held !== null)
                 digestSince = earliestChangedDayMs(held, listed.days);
               await withWriteLock(async () => {
                 assertActive();
@@ -916,7 +934,7 @@ async function pullDirectUnlocked(
                 )
               )?.value;
           const fullHash =
-            reconciliation && !options.full && !reparse && !progress
+            reconciliation && !options.full && !reparse && !savingsBackfill && !progress
               ? (
                   await db.getFirstAsync<{ value: string }>(
                     "select value from kv where key=?",
@@ -997,6 +1015,8 @@ async function pullDirectUnlocked(
             scanMs = page.scanMs ?? null;
             contentHash = page.contentHash;
             parserVersion = page.events[0]?.parserVersion ?? parserVersion;
+            // One snapshot serves a pass, so any page speaks for all of them.
+            const carriesSavings = since === 0 && page.events[0]?.cacheSavings !== undefined;
             const done = !page.nextCursor;
             const firstSnapshotPage = cursor === undefined;
             if (page.nextCursor && seenCursors.has(page.nextCursor))
@@ -1063,6 +1083,8 @@ async function pullDirectUnlocked(
                       `direct_full_at_${machine.id}`,
                       String(now()),
                     );
+                    if (carriesSavings)
+                      await kvSetString(db, savingsKey(machine.id), "1");
                     if (contentHash && wholeHistory) await kvSetString(db, fullHashKey(machine.id), contentHash);
                     else if (!wholeHistory) await kvDelete(db, fullHashKey(machine.id));
                     if (sameSnapshot)
@@ -1093,6 +1115,7 @@ async function pullDirectUnlocked(
                       contentHash,
                       reconciliation,
                       parserVersion,
+                      savings: carriesSavings,
                     }),
                   );
                 }

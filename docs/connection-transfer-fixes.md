@@ -55,7 +55,13 @@ An in-place package/signature-compatible upgrade preserved all three machine IDs
 
 `--since-ms` still filters after upstream result construction. The pinned core caches parsed source messages; avoiding cold full-history work needs a genuine source index or upstream incremental API at the D2 seam. Resident caching and unchanged-transfer avoidance do not eliminate that work.
 
-Accurate model-price reference transport remains deferred and must preserve tokscale provider/alias/tier semantics. Event costs remain priced by tokscale. Compact/dictionary delta formats and a combined snapshot endpoint are optional protocol follow-ups.
+No model-price reference is sent to the phone: event costs and cache savings are both priced per message by tokscale on the machine. Compact/dictionary delta formats and a combined snapshot endpoint are optional protocol follow-ups.
+
+## Cache savings
+
+`burn-events` prices each message twice through tokscale's `estimate_message`: as it happened, and with its cached tokens (read and written) moved to ordinary input. The difference is `cache_savings`, net of cache-write premiums, so a message that only fills a cache is negative. It is `null` when there is no positive input rate (local and free models), no published rate for a cache bucket the message used, or conflicting model evidence. The wire and mirror carry `cacheSavings` as a decimal string or `"unpriced"`; an absent field (null in the mirror) means the machine's exporter predates it, and is never shown as $0.
+
+A reporter whose rows carry the field advertises `cache-savings`. The phone then pulls that machine's whole history once, ignoring digests and hashes, and records `direct_savings_<environmentId>` when the pass completes. Those proofs cannot stand in for it: an older phone may already have stored the digests of rows whose savings it ignored.
 
 ## Parser pin changes
 

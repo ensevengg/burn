@@ -7,6 +7,9 @@ import {
   bucketTitle,
   formatCost,
   formatCostCompact,
+  formatSignedCost,
+  formatUnpriced,
+  unpricedNote,
   formatCount,
   formatPercent,
   formatRelative,
@@ -396,7 +399,16 @@ const TokenBreakdown = memo(function TokenBreakdown({ metric, rangeId }: { metri
           <TokenStat label="Output" value={totals.outputTokens} />
           <TokenStat label="Cached input" value={totals.cacheReadTokens} />
           <TokenStat label="Uncached input" value={totals.inputTokens} />
-          {savings !== null && <TokenStat label="Cache savings" value={savings} format={formatCost} />}
+          {savings !== null && (
+            <TokenStat
+              label="Cache savings"
+              value={savings.usd}
+              // Every cached token went through local or free models: there is
+              // no API price to have saved against, which is not "$0".
+              format={savings.unpricedShare === 1 ? formatUnpriced : formatSignedCost}
+              note={unpricedNote(savings.unpricedShare)}
+            />
+          )}
           {totals.reasoningTokens > 0 && <TokenStat label="Reasoning" value={totals.reasoningTokens} />}
         </View>
       </Card>
@@ -414,12 +426,23 @@ function SectionSkeleton({ title, height, corner }: { title: string; height: num
   );
 }
 
-function TokenStat({ label, value, format = formatTokens }: { label: string; value: number; format?: (n: number) => string }) {
+function TokenStat({
+  label,
+  value,
+  format = formatTokens,
+  note = null,
+}: {
+  label: string;
+  value: number;
+  format?: (n: number) => string;
+  note?: string | null;
+}) {
   const { C } = useTheme();
   return (
     <View style={styles.tokenStat}>
       <Text style={[type.muted, { color: C.muted }]}>{label}</Text>
       <TweenText value={value} format={format} style={[styles.tokenValue, { color: C.text }]} />
+      {note !== null && <Text style={[styles.tokenNote, { color: C.faint }]}>{note}</Text>}
     </View>
   );
 }
@@ -588,6 +611,7 @@ const styles = StyleSheet.create({
   tokenGrid: { flex: 1, flexDirection: "row", flexWrap: "wrap", rowGap: spacing.m },
   tokenStat: { width: "50%" },
   tokenValue: { fontSize: 16, fontWeight: "700", fontVariant: ["tabular-nums"], marginTop: 1, letterSpacing: -0.3 },
+  tokenNote: { fontSize: 10.5, fontVariant: ["tabular-nums"], marginTop: 1 },
   limitCard: { flexDirection: "row", alignItems: "flex-start", gap: spacing.m, paddingVertical: 14 },
   limitMetrics: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 216, rowGap: spacing.m },
   limitMetric: { width: 72, alignItems: "center" },

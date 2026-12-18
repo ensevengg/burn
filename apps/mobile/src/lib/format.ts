@@ -139,6 +139,21 @@ export function formatCost(cost: number): string {
   return "$0";
 }
 
+/** For amounts that can be negative, such as a window that only filled caches. */
+export function formatSignedCost(cost: number): string {
+  return cost < 0 ? `-${formatCost(-cost)}` : formatCost(cost);
+}
+
+/** An amount with no API rate behind it, where "$0" would read as free. */
+export const formatUnpriced = () => "Unpriced";
+
+/** Caption for savings that leave out tokens with no API rate. */
+export function unpricedNote(share: number): string | null {
+  if (share <= 0 || share >= 1) return null;
+  const percent = Math.round(share * 100);
+  return `${percent < 1 ? "<1" : Math.min(percent, 99)}% unpriced`;
+}
+
 export function formatPercent(fraction: number): string {
   return `${(fraction * 100).toFixed(1)}%`;
 }

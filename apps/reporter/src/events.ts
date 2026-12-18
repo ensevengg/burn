@@ -6,7 +6,7 @@
  * schema (the optional fields cover the small deltas: null/empty dedup_key,
  * missing timezone enrichment, numeric cost).
  */
-import { normalizeCostSource, type MachineEventInput } from "@burn/sync-api";
+import { normalizeCostSource, UNPRICED_SAVINGS, type MachineEventInput } from "@burn/sync-api";
 import { z } from "zod";
 
 export const eventExportRowSchema = z.object({
@@ -32,6 +32,8 @@ export const eventExportRowSchema = z.object({
   /** serde f64 upstream; decimal strings accepted for forward compatibility. */
   cost: z.union([z.number(), z.string()]),
   cost_source: z.string(),
+  /** USD prompt caching saved; null has no API rate, absent is an older exporter. */
+  cache_savings: z.number().nullable().optional(),
   duration_ms: z.number().int().nonnegative().safe().nullable().optional(),
   message_count: z.number().int().nonnegative().safe().optional(),
   is_turn_start: z.boolean().optional(),
@@ -158,6 +160,9 @@ export function exportRowToMachineInput(row: EventExportRow, tokscalePin: string
     durationMs: row.duration_ms ?? null,
     cost: costToDecimalString(row.cost),
     costSource,
+    ...(row.cache_savings === undefined
+      ? {}
+      : { cacheSavings: row.cache_savings === null ? UNPRICED_SAVINGS : costToDecimalString(row.cache_savings) }),
     // unknown source = pricing missing; conflicted rows stay unpriced upstream.
     costIsComplete: costSource !== "unknown" && !conflicted,
     modelAttributionConflicted: conflicted,

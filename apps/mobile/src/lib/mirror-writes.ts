@@ -33,6 +33,7 @@ const columns = [
   "duration_ms",
   "cost",
   "cost_source",
+  "cache_savings",
   "cost_is_complete",
   "model_attribution_conflicted",
   "parser_version",
@@ -193,6 +194,7 @@ function eventBindings(e: UsageEvent) {
     e.durationMs,
     e.cost,
     e.costSource,
+    e.cacheSavings ?? null,
     e.costIsComplete ? 1 : 0,
     e.modelAttributionConflicted ? 1 : 0,
     e.parserVersion,
@@ -221,7 +223,7 @@ async function writeEvents(
       for (const row of rows) known.add(row.event_id);
     }
   }
-  // 32 × 27 bindings stays below the classic 999-parameter SQLite limit.
+  // 32 × 28 bindings stays below the classic 999-parameter SQLite limit.
   for (let i = 0; i < events.length; i += 32) {
     assertActive();
     const chunk = events.slice(i, i + 32);

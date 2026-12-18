@@ -58,6 +58,8 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
           duration_ms integer,
           cost text not null default '0',
           cost_source text not null default 'unknown',
+          -- Decimal USD, 'unpriced' (no API rate), or null (not reported).
+          cache_savings text,
           cost_is_complete integer not null default 0,
           model_attribution_conflicted integer not null default 0,
           parser_version text not null default 'unknown'
@@ -119,12 +121,8 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
           last_ping_at text,
           last_error text
         );
-        create table if not exists model_prices (
-          model_id text primary key,
-          input_cost_per_m real not null,
-          cache_read_cost_per_m real not null,
-          output_cost_per_m real
-        );
+        -- Replaced by usage_events.cache_savings; only demo data ever filled it.
+        drop table if exists model_prices;
       `);
       // C1 parity: installs created before export_schema existed get the column
       // added here; fresh installs already have it from the create block.
@@ -141,6 +139,11 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
       }
       try {
         await db.execAsync("alter table machine_metrics add column ram_temp_c real");
+      } catch {
+        /* column already exists */
+      }
+      try {
+        await db.execAsync("alter table usage_events add column cache_savings text");
       } catch {
         /* column already exists */
       }
@@ -184,7 +187,6 @@ export async function wipeForReseed(db: SQLite.SQLiteDatabase): Promise<void> {
     await db.runAsync("delete from environments");
     await db.runAsync("delete from quota_snapshots");
     await db.runAsync("delete from direct_machines");
-    await db.runAsync("delete from model_prices");
     await db.runAsync("delete from reconcile_sessions");
     await db.runAsync("delete from reconcile_new_events");
     await db.runAsync(

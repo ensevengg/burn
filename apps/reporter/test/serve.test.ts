@@ -781,3 +781,18 @@ test("health never serves readings stamped after the machine's current time", as
   now += 40_000;
   expect((await history.since(0)).map((sample) => sample.capturedAtMs)).toEqual([now - 40_000, now]);
 });
+
+test("/ping advertises cache savings only while the served rows carry them", async () => {
+  const { parseLiveEventsPage, parseLivePing } = await import("@burn/sync-api");
+  for (const [row, expected] of [
+    [EXPORTER_ROW_WITH_KEY, undefined],
+    [{ ...EXPORTER_ROW_WITH_KEY, cache_savings: 0.25 }, "0.250000"],
+    [{ ...EXPORTER_ROW_WITH_KEY, cache_savings: null }, "unpriced"],
+  ] as const) {
+    const fetch = createLiveFetch(deps({ exporterScan: async () => JSON.stringify(row) }));
+    const page = parseLiveEventsPage(await (await fetch(new Request("http://machine/live/events"))).json());
+    expect(page.events[0]!.cacheSavings).toBe(expected);
+    const ping = parseLivePing(await (await fetch(new Request("http://machine/ping"))).json());
+    expect(ping.capabilities!.includes("cache-savings")).toBe(expected !== undefined);
+  }
+});

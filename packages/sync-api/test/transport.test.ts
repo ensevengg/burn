@@ -72,6 +72,15 @@ test("machine events reject malformed money, booleans, tokens and missing conten
   expect(() => parseLivePing({ protocol: 2 })).toThrow("Unsupported live protocol");
 });
 
+test("cache savings are a decimal, unpriced, or absent from older reporters", () => {
+  const savings = (over: object) =>
+    parseLiveEventsPage({ generatedAt, events: [{ ...event, ...over }] }).events[0]!;
+  expect(savings({ cacheSavings: "-0.100000" }).cacheSavings).toBe("-0.100000");
+  expect(savings({ cacheSavings: "unpriced" }).cacheSavings).toBe("unpriced");
+  expect("cacheSavings" in savings({})).toBe(false);
+  for (const cacheSavings of [null, 0.1, "free", ""]) expect(() => savings({ cacheSavings })).toThrow();
+});
+
 test("machine quota percentages require finite numbers", () => {
   const quota = { provider: "codex", accountKey: "a", metric: "weekly" };
   for (const usedPercent of [true, false, "", " ", [], {}, "NaN", "12.50"])
