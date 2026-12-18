@@ -133,8 +133,18 @@ export function deriveDedupKeys(rows: EventExportRow[]): void {
   }
 }
 
-export function exportRowToMachineInput(row: EventExportRow, tokscalePin: string): MachineEventInput {
-  const costSource = normalizeCostSource(row.cost_source);
+/** Whether a row's provider serves a self-hosted model (local-models.ts). */
+export type IsLocalProvider = (provider: string) => boolean;
+
+export function exportRowToMachineInput(
+  row: EventExportRow,
+  tokscalePin: string,
+  isLocal: IsLocalProvider = () => false,
+): MachineEventInput {
+  const local = isLocal(row.provider_id);
+  // A self-hosted model has no API price: tokscale's estimate for it is some
+  // catalog row its name resembles. Report it unpriced, never as spend.
+  const costSource = local ? "unknown" : normalizeCostSource(row.cost_source);
   const conflicted = row.model_attribution_conflicted ?? false;
   return {
     client: row.client,
@@ -158,11 +168,11 @@ export function exportRowToMachineInput(row: EventExportRow, tokscalePin: string
     messageCount: row.message_count ?? 1,
     isTurnStart: row.is_turn_start ?? false,
     durationMs: row.duration_ms ?? null,
-    cost: costToDecimalString(row.cost),
+    cost: local ? costToDecimalString(0) : costToDecimalString(row.cost),
     costSource,
     ...(row.cache_savings === undefined
       ? {}
-      : { cacheSavings: row.cache_savings === null ? UNPRICED_SAVINGS : costToDecimalString(row.cache_savings) }),
+      : { cacheSavings: row.cache_savings === null || local ? UNPRICED_SAVINGS : costToDecimalString(row.cache_savings) }),
     // unknown source = pricing missing; conflicted rows stay unpriced upstream.
     costIsComplete: costSource !== "unknown" && !conflicted,
     modelAttributionConflicted: conflicted,
@@ -174,12 +184,13 @@ export function exportRowToMachineInput(row: EventExportRow, tokscalePin: string
 export function exportRowsToMachineInputs(
   rows: EventExportRow[],
   tokscalePin: string,
+  isLocal?: IsLocalProvider,
 ): MachineEventInput[] {
   deriveDedupKeys(rows);
   return rows.map((row) => {
     if (!row.dedup_key) {
       throw new Error("burn-events row without dedup_key after fallback derivation");
     }
-    return exportRowToMachineInput(row, tokscalePin);
+    return exportRowToMachineInput(row, tokscalePin, isLocal);
   });
 }

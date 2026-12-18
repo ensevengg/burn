@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { runControls, runDaemon, runDoctor, runInit, runUsage } from "./commands.js";
+import { runControls, runDaemon, runDoctor, runInit, runLocal, runUsage } from "./commands.js";
 import { runServe } from "./serve.js";
 import { runInstallService, runUninstallService } from "./service.js";
 import { runPair } from "./pair.js";
@@ -27,6 +27,8 @@ Usage: burn-report <command> [flags]
   serve     Alias for daemon
   controls  Opt-in machine controls: status | enable power-mode |
             disable power-mode | polkit-rule
+  local     Self-hosted model providers, reported unpriced: list |
+            add <provider…> | paid <provider…> | reset <provider…>
   help      This text
 
 Then scan 'burn-report pair' on the phone (Machines → + → Scan QR).
@@ -48,8 +50,8 @@ try {
     : command === "install-service" ? ["bind", "port", "print"]
     : command === "pair" ? ["bind", "port"] : [];
   const args = new Map<string, string>();
-  // `controls` takes positional words, not flags.
-  for (let i = 1; command !== "controls" && i < argv.length; i++) {
+  // `controls` and `local` take positional words, not flags.
+  for (let i = 1; command !== "controls" && command !== "local" && i < argv.length; i++) {
     const arg = argv[i]!;
     const hint = arg.startsWith("--") ? removed.get(arg.slice(2)) : undefined;
     if (hint) throw new Error(hint);
@@ -75,6 +77,7 @@ try {
       if (argv.length > 3) throw new Error("usage: burn-report controls [status|enable|disable|polkit-rule] [power-mode]");
       process.exitCode = await runControls(argv[1] ?? "status", argv[2]);
       break;
+    case "local": process.exitCode = runLocal(argv[1] ?? "list", argv.slice(2)); break;
     case "help": case "--help": case "-h": usage(); break;
     default: throw new Error(`Unknown command: ${command} (try 'burn-report help')`);
   }

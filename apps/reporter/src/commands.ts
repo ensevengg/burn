@@ -8,6 +8,7 @@ import { fetchUsage, tokscaleVersion } from "./tokscale.js";
 import { exporterVersion, exporterCapabilities } from "./exporter.js";
 import { runServe, tailscaleIp } from "./serve.js";
 import { PowerModeController } from "./power-mode.js";
+import { detectLocalProviders, normalizeProvider, type LocalReason } from "./local-models.js";
 
 export { REPORTER_VERSION, tokscaleQuotaInputs, currentUtcOffsetMinutes } from "./tokscale.js";
 
@@ -23,17 +24,19 @@ export function runInit(args: Map<string, string>): void {
   // Every flag is optional: an unnamed machine is named after its hostname.
   const osKind = configSchema.shape.osKind.parse(args.get("os") ?? detectOsKind());
   const defaults = defaultIdentity(osKind);
-  // Renaming keeps the port the phone already uses and any enabled controls.
+  // Renaming keeps the port the phone already uses, enabled controls,
+  // self-hosted overrides, the host group and the reporting timezone.
   let previous: Partial<BurnConfig> = {};
   try { previous = loadConfig(); } catch { /* first init */ }
   const config = configSchema.parse({
     ...(previous.controls === undefined ? {} : { controls: previous.controls }),
+    ...(previous.localProviders === undefined ? {} : { localProviders: previous.localProviders }),
     ...(previous.port !== undefined ? { port: previous.port } : osKind === "wsl" ? { port: WSL_DEFAULT_PORT } : {}),
     environmentSlug: args.get("slug") ?? defaults.environmentSlug,
     environmentName: args.get("name") ?? defaults.environmentName,
-    hostGroup: args.get("host-group") ?? defaults.hostGroup,
+    hostGroup: args.get("host-group") ?? (previous.hostGroup !== undefined ? previous.hostGroup : defaults.hostGroup),
     osKind,
-    reportingTimezone: args.get("tz") ?? defaults.reportingTimezone,
+    reportingTimezone: args.get("tz") ?? previous.reportingTimezone ?? defaults.reportingTimezone,
     tokscalePin: args.get("tokscale-pin") ?? TOKSCALE_PIN,
   });
   saveConfig(config);
@@ -123,5 +126,46 @@ export async function runControls(action: string, feature: string | undefined): 
   console.log(`mode         ${state.mode ?? "unknown"} (of ${state.modes.join(", ")})${state.degraded ? ` — degraded: ${state.degraded}` : ""}`);
   for (const fan of state.fans)
     console.log(`fan          ${fan.label}: ${fan.rpm} rpm${fan.maxRpm ? ` of ${fan.maxRpm}` : ""}`);
+  return 0;
+}
+
+const LOCAL_REASONS: Record<LocalReason, string> = {
+  configured: "set with burn-report local",
+  endpoint: "harness endpoint",
+  remembered: "harness endpoint, remembered",
+  runtime: "local runtime name",
+};
+
+/** `local [list|add|paid|reset] [provider…]` — which providers are self-hosted.
+ * Their rows are reported unpriced instead of at a lookalike's API rate. */
+export function runLocal(action: string, providers: string[]): number {
+  const config = loadConfig();
+  const ids = providers.map(normalizeProvider).filter((id) => id !== "");
+  if (action === "add" || action === "paid" || action === "reset") {
+    if (ids.length === 0) throw new Error(`local ${action} needs at least one provider id, as it appears in burn (e.g. hp-qwen)`);
+    const drop = (list: string[] | undefined) => (list ?? []).filter((id) => !ids.includes(normalizeProvider(id)));
+    const local = drop(config.localProviders?.local);
+    const paid = drop(config.localProviders?.paid);
+    if (action === "add") local.push(...ids);
+    if (action === "paid") paid.push(...ids);
+    const next = { ...(local.length ? { local } : {}), ...(paid.length ? { paid } : {}) };
+    const { localProviders: _previous, ...rest } = config;
+    saveConfig(Object.keys(next).length ? { ...rest, localProviders: next } : rest);
+    const verb = action === "add" ? "marked self-hosted" : action === "paid" ? "marked paid" : "back to automatic detection";
+    console.log(`${ids.join(", ")} ${verb}. Restart the daemon to apply. The phone rewrites older history at its daily check, or at once with a full refresh.`);
+    return 0;
+  }
+  if (action !== "list") throw new Error(`Unknown local action: ${action} (list, add, paid, reset)`);
+  const detected = detectLocalProviders(config.localProviders);
+  console.log("Self-hosted providers are reported unpriced: no cost, no cache savings.\n");
+  for (const decision of detected.decisions) {
+    if (decision.reason === "runtime") continue;
+    console.log(`${decision.local ? "local" : "paid "}  ${decision.provider.padEnd(18)} ${LOCAL_REASONS[decision.reason]}${decision.detail ? `: ${decision.detail}` : ""}`);
+  }
+  const runtimes = detected.decisions.filter((decision) => decision.reason === "runtime").map((decision) => decision.provider);
+  console.log(`local  (built in)          ${runtimes.join(", ")}`);
+  console.log("\nburn-report local add <provider…>    always self-hosted (e.g. one no harness config mentions any more)");
+  console.log("burn-report local paid <provider…>   never self-hosted (e.g. a local proxy in front of a paid API)");
+  console.log("burn-report local reset <provider…>  back to automatic detection");
   return 0;
 }

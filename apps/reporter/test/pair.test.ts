@@ -44,6 +44,18 @@ describe("reporter port", () => {
     runInit(new Map([["name", "Renamed"]]));
     expect(loadConfig()).toMatchObject({ environmentName: "Renamed", port: 9001, controls: { powerMode: true } });
   });
+
+  test("renaming keeps the host group, timezone and self-hosted overrides", () => {
+    const { config } = loadOrInitConfig();
+    saveConfig({ ...config, hostGroup: "main-box", reportingTimezone: "Europe/Berlin", localProviders: { local: ["hp-qwen"], paid: ["proxy"] } });
+    runInit(new Map([["name", "Renamed"]]));
+    expect(loadConfig()).toMatchObject({
+      environmentName: "Renamed", hostGroup: "main-box", reportingTimezone: "Europe/Berlin",
+      localProviders: { local: ["hp-qwen"], paid: ["proxy"] },
+    });
+    runInit(new Map([["tz", "UTC"], ["host-group", "other"]]));
+    expect(loadConfig()).toMatchObject({ hostGroup: "other", reportingTimezone: "UTC" });
+  });
 });
 
 describe("pairing code", () => {

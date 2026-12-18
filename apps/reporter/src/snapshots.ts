@@ -11,6 +11,7 @@ import {
   fetchEventsJsonl,
 } from "./exporter";
 import { fetchUsage, tokscaleQuotaInputs } from "./tokscale";
+import { detectLocalProviders, type LocalProviders } from "./local-models";
 
 export interface MachineSnapshot {
   id: string;
@@ -52,6 +53,9 @@ interface SnapshotDeps {
   check?: () => Promise<string | null>;
   ttlMs?: number;
   fingerprint?: () => Promise<string | null>;
+  /** Which providers are self-hosted; read before every scan, since harness
+   * configs change without touching any transcript. */
+  localProviders?: () => LocalProviders;
 }
 
 /** A normalized full snapshot covers every requested window. One scan promise
@@ -185,9 +189,12 @@ export class MachineSnapshots {
     }
     // Keep main's source fingerprint fast path behind the resumable snapshot
     // cache. Injected scans opt in explicitly so fixtures never probe a binary.
-    const fingerprint = this.deps.fingerprint
+    const local = this.deps.localProviders?.();
+    const sourceFingerprint = this.deps.fingerprint
       ? await this.deps.fingerprint()
       : this.deps.scan ? null : await exporterFingerprint();
+    // A provider changing sides rewrites its rows with no source change.
+    const fingerprint = sourceFingerprint === null ? null : `${sourceFingerprint}|${local?.signature ?? ""}`;
     if (!force && fingerprint !== null && fingerprint === this.sourceFingerprint && this.latest && this.now() >= this.latest.startedAtMs) {
       this.refreshedAt = this.now();
       this.history.set(this.latest.id, { snapshot: this.latest, touchedAt: this.now() });
@@ -197,7 +204,7 @@ export class MachineSnapshots {
     const rows = parseEventsJsonl(
       await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, 90_000)))(0),
     );
-    const events = exportRowsToMachineInputs(rows, this.pin).sort(
+    const events = exportRowsToMachineInputs(rows, this.pin, local?.isLocal).sort(
       (a, b) =>
         a.occurredAtMs - b.occurredAtMs ||
         a.client.localeCompare(b.client) ||
@@ -281,7 +288,9 @@ export function snapshotsFor(config: BurnConfig) {
   let store = stores.get(config.tokscalePin);
   if (!store) {
     store = {
-      events: new MachineSnapshots(config.tokscalePin),
+      events: new MachineSnapshots(config.tokscalePin, {
+        localProviders: () => detectLocalProviders(config.localProviders),
+      }),
       quotas: new QuotaSnapshots(
         async () => tokscaleQuotaInputs(await fetchUsage(config.tokscalePin)),
         Date.now,
