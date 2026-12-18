@@ -462,6 +462,29 @@ test("source fingerprints retain main's warm cache across TTLs without changing 
   expect(scans).toBe(3);
 });
 
+test("a provider changing sides rescans with unchanged sources and prices its rows unpriced", async () => {
+  const { MachineSnapshots } = await import("../src/snapshots");
+  let time = 1000;
+  let scans = 0;
+  let local = false;
+  const snapshots = new MachineSnapshots(CONFIG.tokscalePin, {
+    now: () => time, check: async () => CONFIG.tokscalePin,
+    fingerprint: async () => "same",
+    localProviders: () => ({ isLocal: () => local, signature: local ? "all" : "", decisions: [] }),
+    scan: async () => { scans++; return JSON.stringify(EXPORTER_ROW_WITH_KEY); },
+  });
+  const before = await snapshots.get();
+  time += 31_000;
+  expect(await snapshots.get()).toBe(before);
+  expect(scans).toBe(1);
+  local = true;
+  time += 31_000;
+  const after = await snapshots.get();
+  expect(scans).toBe(2);
+  expect(after.contentHash).not.toBe(before.contentHash);
+  expect(after.events[0]!.cost).toBe("0.000000");
+});
+
 test("a missing source fingerprint keeps scanning and a clock rollback renews scan boundaries", async () => {
   const { MachineSnapshots } = await import("../src/snapshots");
   let time = 100_000;

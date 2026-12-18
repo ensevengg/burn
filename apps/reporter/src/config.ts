@@ -34,6 +34,11 @@ export const configSchema = z
     /** Port the daemon listens on. Absent means 8787; fresh WSL installs get
      * 8788 because mirrored networking shares the Windows reporter's address. */
     port: z.number().int().min(1).max(65535).optional(),
+    /** Owner's say on which providers are self-hosted (`burn-report local`);
+     * anything unlisted is decided from harness configs (local-models.ts). */
+    localProviders: z
+      .object({ local: z.array(z.string()).optional(), paid: z.array(z.string()).optional() })
+      .optional(),
   });
 
 export const DEFAULT_PORT = 8787;
