@@ -24,17 +24,19 @@ export function runInit(args: Map<string, string>): void {
   // Every flag is optional: an unnamed machine is named after its hostname.
   const osKind = configSchema.shape.osKind.parse(args.get("os") ?? detectOsKind());
   const defaults = defaultIdentity(osKind);
-  // Renaming keeps the port the phone already uses and any enabled controls.
+  // Renaming keeps the port the phone already uses, enabled controls,
+  // self-hosted overrides, the host group and the reporting timezone.
   let previous: Partial<BurnConfig> = {};
   try { previous = loadConfig(); } catch { /* first init */ }
   const config = configSchema.parse({
     ...(previous.controls === undefined ? {} : { controls: previous.controls }),
+    ...(previous.localProviders === undefined ? {} : { localProviders: previous.localProviders }),
     ...(previous.port !== undefined ? { port: previous.port } : osKind === "wsl" ? { port: WSL_DEFAULT_PORT } : {}),
     environmentSlug: args.get("slug") ?? defaults.environmentSlug,
     environmentName: args.get("name") ?? defaults.environmentName,
-    hostGroup: args.get("host-group") ?? defaults.hostGroup,
+    hostGroup: args.get("host-group") ?? (previous.hostGroup !== undefined ? previous.hostGroup : defaults.hostGroup),
     osKind,
-    reportingTimezone: args.get("tz") ?? defaults.reportingTimezone,
+    reportingTimezone: args.get("tz") ?? previous.reportingTimezone ?? defaults.reportingTimezone,
     tokscalePin: args.get("tokscale-pin") ?? TOKSCALE_PIN,
   });
   saveConfig(config);
