@@ -140,11 +140,13 @@ export function spawnRunner(
   runner: Runner,
   args: string[],
   timeoutMs: number,
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(runner.command, [...runner.prefix, ...args], {
       shell: false,
-      env: { ...process.env, NPM_CONFIG_YES: "true" },
+      env: { ...process.env, NPM_CONFIG_YES: "true", ...options.env },
+      ...(options.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
     });
     let stdout = "";
     let stderr = "";

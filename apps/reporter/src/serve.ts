@@ -1,6 +1,7 @@
 import { SystemMetricHistory } from "./system-metrics";
 import { gzipSync } from "node:zlib";
 import { networkInterfaces, platform } from "node:os";
+import { priceRefresher } from "./pricing";
 import { MachineSnapshots, QuotaSnapshots, snapshotDayDigests, snapshotsFor } from "./snapshots";
 /** Machine backend bound to the tailnet (or loopback for local diagnostics).
  * Serves validated, priced tokscale rows and vendor quotas from shared
@@ -487,6 +488,9 @@ export async function startLiveServer(
   const stopWarm = injected
     ? null
     : snapshotsFor(config).events.keepWarm(10_000, (message) => console.warn(`[scan] ${message}`));
+  const stopPrices = injected
+    ? null
+    : priceRefresher.start(snapshotsFor(config).events.get(), (message) => console.warn(`[prices] ${message}`));
   const boundPort = server.port ?? port;
   let stopped = false;
   return {
@@ -500,6 +504,7 @@ export async function startLiveServer(
       stopped = true;
       if (sampler) clearInterval(sampler);
       stopWarm?.();
+      stopPrices?.();
       server.stop(true);
     },
   };

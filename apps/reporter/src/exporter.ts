@@ -138,12 +138,27 @@ export async function exporterFingerprint(): Promise<string | null> {
   }
 }
 
+/** Download the expired price lists, outside any scan. Needs the
+ * `pricing-refresh-v1` capability; rejects when a list could not be fetched. */
+export async function refreshExporterPrices(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  const runner = await resolveExporter();
+  await spawnRunner(runner, ["--refresh-pricing"], timeoutMs, signal ? { signal } : {});
+}
+
+let cachedPrices = false;
+/** While something refreshes prices beside the scans, tell the exporter to use
+ * its price lists at any age instead of downloading them first. An environment
+ * variable rather than a flag, because an older exporter ignores it. */
+export function scanWithCachedPrices(active: boolean): void {
+  cachedPrices = active;
+}
+
 /** Full scan through the exporter; returns its raw JSONL stdout. */
 export async function fetchEventsJsonl(sinceMs: number, timeoutMs = 300_000): Promise<string> {
   const runner = await resolveExporter();
   const args = sinceMs > 0 ? ["--since-ms", String(sinceMs)] : [];
   try {
-    const { stdout } = await spawnRunner(runner, args, timeoutMs);
+    const { stdout } = await spawnRunner(runner, args, timeoutMs, cachedPrices ? { env: { BURN_PRICING: "cached" } } : {});
     return stdout;
   } catch (err) {
     if (err instanceof TokscaleError) throw new ExporterError(err.message);
