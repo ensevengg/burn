@@ -140,7 +140,7 @@ test("a dropped connection resumes in the range it stopped in, and proves nothin
   expect(await s.pull({ pingRetryWindowMs: 0 })).toMatchObject({ state: "offline" });
   s.state.down = false;
   expect(s.kv(KEYS.fullAt)).toBe(fullAt);
-  expect(s.kv(KEYS.digests)).toBe(held);
+  expect(Object.keys(JSON.parse(s.kv(KEYS.digests)!)).length).toBeLessThan(Object.keys(JSON.parse(held!)).length);
   expect(await s.pull({ continuation: true })).toMatchObject({ state: "live", hasMore: false });
   expect(s.windows()).toEqual([20, 12, 3]);
   await expectProven(s);
@@ -205,6 +205,24 @@ test("an expired snapshot, one that moved and a rejected cursor fall back to the
   s.state.reject = 0;
   await s.pull();
   await expectProven(s);
+});
+
+test("days rewritten since the last completed reconciliation are downloaded even when the machine goes back", async () => {
+  const s = await setup();
+  s.state.clock += DAY;
+  s.addToday(5);
+  for (const day of [3, 20]) s.reprice(day, 0);
+  // The snapshot expires mid-way, so the outage prices land on the phone
+  // while the digests from before the outage stay.
+  await s.pull({ maxPages: 1 });
+  await s.rescan(4);
+  await s.pull();
+  expect(s.wrong()).toBe(0);
+  expect(s.kv(KEYS.progress)).toBeNull();
+  for (const day of [3, 20]) s.reprice(day, 1);
+  s.state.clock += DAY;
+  await s.pull();
+  expect(s.wrong()).toBe(0);
 });
 
 test("an explicit full refresh starts from zero in the middle of a plan", async () => {

@@ -148,6 +148,27 @@ function digestsKey(envId: string, pending = false): string {
   return `direct_digests_${pending ? "pending_" : ""}${envId}`;
 }
 
+/** Caller owns the transaction. Rows of `days` were just overwritten with
+ * different content, so the last completed reconciliation no longer vouches
+ * for them: should the machine go back to the content it held then (a pricing
+ * hiccup, a provider override undone), its digests and hash would match again
+ * while the mirror keeps the content in between. */
+async function forgetProof(db: SQLiteDatabase, envId: string, days: Iterable<number>): Promise<void> {
+  await kvDelete(db, fullHashKey(envId));
+  const raw = (
+    await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [digestsKey(envId)])
+  )?.value;
+  if (!raw) return;
+  const held: Record<string, string> = JSON.parse(raw);
+  let dropped = false;
+  for (const day of days) {
+    if (held[String(day)] === undefined) continue;
+    delete held[String(day)];
+    dropped = true;
+  }
+  if (dropped) await kvSetString(db, digestsKey(envId), JSON.stringify(held));
+}
+
 /** Resolves after `ms`, or as soon as `signal` aborts. */
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -1088,6 +1109,11 @@ async function pullDirectUnlocked(
                   assertActive,
                   reconciliation,
                 );
+                if (changed)
+                  await forgetProof(
+                    db, machine.id,
+                    new Set(events.map((e) => Math.floor(e.occurredAtMs / DAY_MS))),
+                  );
                 if (reconciliation) {
                   if (firstSnapshotPage) await resetReconciledSessions(db, machine.id);
                   await trackReconciledSessions(db, machine.id, events);
