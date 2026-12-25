@@ -10,7 +10,7 @@ import { mergePeerEvents } from "../src/lib/mirror-writes";
 import { mirrorFixture } from "./mirror-fixture";
 
 const DAY = 86_400_000;
-const savingsOf = async (db: SQLiteDatabase) => (await queryWindowOverview(db, "UTC", null, "cost")).cacheSavings;
+const savingsOf = async (db: SQLiteDatabase) => (await queryWindowOverview(db, "UTC", null)).cacheSavings;
 const row = (key: string, occurredAtMs: number, over: Partial<MachineEventInput> = {}): MachineEventInput => ({
   client: "claude", providerId: "anthropic", modelId: "claude-opus-5-5", sessionId: "s", sessionTitle: null,
   workspaceKey: null, workspaceLabel: null, agent: null, occurredAtMs, sourceOffsetMinutes: 0,

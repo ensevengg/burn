@@ -40,7 +40,7 @@ describe("eventTokens", () => {
 
 describe("overview series", () => {
   const series = async (db: Awaited<ReturnType<typeof mirror>>, zone: string) =>
-    (await queryWindowOverview(db, zone, null, "cost", "daily")).series;
+    (await queryWindowOverview(db, zone, null, "daily")).series;
 
   test("day buckets respect the reporting timezone, not the device", async () => {
     // 2026-09-04T20:30Z is Sep 5 in IST, Sep 4 in UTC.
@@ -68,9 +68,9 @@ describe("historical peak", () => {
     { at: "2026-09-05T06:00:00Z", inputTokens: 2_600_000 },
   );
   test("the daily peak covers all history", async () => {
-    expect(await queryGranularityMax(await history(), IST, "daily")).toBe(3_000_000);
+    expect(await queryGranularityMax(await history(), IST, "daily")).toMatchObject({ tokens: 3_000_000 });
   });
   test("monthly buckets sum days before taking the peak", async () => {
-    expect(await queryGranularityMax(await history(), IST, "monthly")).toBe(3_300_000);
+    expect(await queryGranularityMax(await history(), IST, "monthly")).toMatchObject({ tokens: 3_300_000 });
   });
 });

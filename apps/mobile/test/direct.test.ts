@@ -1109,7 +1109,7 @@ test("health downloaded after reset cannot repopulate the mirror", async () => {
 
     await pullDirectFromMachines(fx.db, { apiFor });
 
-    const { totals } = await queryWindowOverview(fx.db, "UTC", null, "tokens", "yearly");
+    const { totals } = await queryWindowOverview(fx.db, "UTC", null, "yearly");
     expect(totals).toMatchObject({
       inputTokens: 30,
       outputTokens: 6,

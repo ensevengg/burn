@@ -100,30 +100,40 @@ function windowSql(days: UsageWindowDays): string {
   return `${time} >= ? and ${time} < ?`;
 }
 
+/** The largest calendar bucket in all history, by each metric. */
+export interface Peak {
+  cost: number;
+  tokens: number;
+}
+
 export async function queryGranularityMax(
   db: SQLiteDatabase,
   timeZone: string,
   granularity: Granularity,
-  metric: "cost" | "tokens" = "tokens",
   signal?: AbortSignal,
-): Promise<number> {
+): Promise<Peak> {
   if (signal?.aborted) throw new Error("Query cancelled");
-  const slots = await db.getAllAsync<{ slot: number; value: number }>(
-    `select occurred_at_ms / ${SLOT_MS} as slot,
-            ${metric === "cost" ? "sum(cast(cost as real))" : `sum(${TOKEN_SUM})`} as value
+  const slots = await db.getAllAsync<Peak & { slot: number }>(
+    `select occurred_at_ms / ${SLOT_MS} as slot, sum(cast(cost as real)) as cost, sum(${TOKEN_SUM}) as tokens
        from usage_events where ${windowSql(null)} group by slot`,
     [usageWindowStart(null), Date.now() + DAY_MS],
   );
   if (signal?.aborted) throw new Error("Query cancelled");
-  const buckets = new Map<string, number>();
-  let max = 0;
-  for (const { slot, value } of slots) {
-    const key = bucketKey(Number(slot) * SLOT_MS, timeZone, granularity);
-    const total = (buckets.get(key) ?? 0) + Number(value);
-    buckets.set(key, total);
-    if (total > max) max = total;
+  const buckets = new Map<string, Peak>();
+  const peak: Peak = { cost: 0, tokens: 0 };
+  for (const { slot, cost, tokens } of slots) {
+    const key = bucketKey(slot * SLOT_MS, timeZone, granularity);
+    let bucket = buckets.get(key);
+    if (bucket === undefined) {
+      bucket = { cost: 0, tokens: 0 };
+      buckets.set(key, bucket);
+    }
+    bucket.cost += cost;
+    bucket.tokens += tokens;
+    peak.cost = Math.max(peak.cost, bucket.cost);
+    peak.tokens = Math.max(peak.tokens, bucket.tokens);
   }
-  return max;
+  return peak;
 }
 
 /** Local mirror deletion for machine removal (machine registry is removed separately). */
@@ -407,9 +417,15 @@ export interface WindowOverview {
   /** Distinct sessions in the window. */
   sessions: number;
   series: SeriesBucket[];
+  /** In order of first use in the window; rank with rankClients. */
   byClient: ClientShare[];
   /** Null until a machine reports savings. */
   cacheSavings: CacheSavings | null;
+}
+
+/** Largest first. Equal shares keep the order the agents first appear in. */
+export function rankClients(clients: ClientShare[], metric: "cost" | "tokens"): ClientShare[] {
+  return [...clients].sort((a, b) => b[metric] - a[metric]);
 }
 
 /** One client's usage in one 15-minute UTC slot. */
@@ -470,7 +486,6 @@ export async function queryWindowOverview(
   db: SQLiteDatabase,
   timeZone: string,
   days: UsageWindowDays,
-  metric: "cost" | "tokens",
   granularity: Granularity = "daily",
   signal?: AbortSignal,
 ): Promise<WindowOverview> {
@@ -543,7 +558,7 @@ export async function queryWindowOverview(
     },
     sessions: total.sessions,
     series: [...buckets.values()].sort((a, b) => (a.key < b.key ? -1 : 1)),
-    byClient: [...clients.values()].sort((a, b) => (metric === "cost" ? b.cost - a.cost : b.tokens - a.tokens)),
+    byClient: [...clients.values()],
     // Savings as the machines priced them, message by message.
     cacheSavings:
       total.savingsReported === 0

@@ -3,7 +3,7 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import type { MachineEventInput } from "@burn/sync-api";
 import {
   eventTokens, queryClients, queryGranularityMax, queryModels, querySessions, queryWindowOverview,
-  queryWorkspaces,
+  queryWorkspaces, rankClients,
 } from "../src/data/repository";
 import { mergePeerEvents } from "../src/lib/mirror-writes";
 import {
@@ -111,12 +111,13 @@ test("the historical peak from 15-minute slots equals bucketing every event, in 
       const expected = bucketTotals(rows, zone, granularity);
       const tokens = Math.max(...[...expected.values()].map((b) => b.tokens));
       const cost = Math.max(...[...expected.values()].map((b) => b.cost));
-      expect(await queryGranularityMax(fx.db, zone, granularity, "tokens")).toBe(tokens);
-      expect(await queryGranularityMax(fx.db, zone, granularity, "cost")).toBeCloseTo(cost, 6);
+      const peak = await queryGranularityMax(fx.db, zone, granularity);
+      expect(peak.tokens).toBe(tokens);
+      expect(peak.cost).toBeCloseTo(cost, 6);
     }
   }
   const empty = mirrorFixture();
-  expect(await queryGranularityMax(empty.db, "UTC", "daily", "cost")).toBe(0);
+  expect(await queryGranularityMax(empty.db, "UTC", "daily")).toEqual({ cost: 0, tokens: 0 });
 });
 
 test("the overview equals aggregating every event, in any zone, window and granularity", async () => {
@@ -132,7 +133,8 @@ test("the overview equals aggregating every event, in any zone, window and granu
     expect(events.length).toBeGreaterThan(0);
     for (const zone of zones)
       for (const [granularity, metric] of [["hourly", "cost"], ["daily", "tokens"], ["monthly", "cost"], ["yearly", "tokens"]] as const) {
-        const actual = await queryWindowOverview(fx.db, zone, days, metric, granularity);
+        const overview = await queryWindowOverview(fx.db, zone, days, granularity);
+        const actual = { ...overview, byClient: rankClients(overview.byClient, metric) };
         const difference = firstDifference(actual, referenceOverview(events, zone, metric, granularity));
         expect(`${zone} ${days} ${granularity} ${difference}`).toBe(`${zone} ${days} ${granularity} null`);
       }
@@ -151,16 +153,16 @@ test("the overview is one statement returning grouped rows, and honours cancella
     },
   } as unknown as typeof fx.db;
   const before = fx.readRows;
-  await queryWindowOverview(db, "UTC", 1, "cost", "hourly");
+  await queryWindowOverview(db, "UTC", 1, "hourly");
   // A page committed between two reads could give totals from one mirror
   // state and session counts from another.
   expect(statements).toBe(1);
   expect(fx.readRows - before).toBeLessThan(50);
 
-  const pending = queryWindowOverview(db, "UTC", null, "cost", "monthly", controller.signal);
+  const pending = queryWindowOverview(db, "UTC", null, "monthly", controller.signal);
   controller.abort();
   await expect(pending).rejects.toThrow("Query cancelled");
-  await expect(queryWindowOverview(db, "UTC", null, "cost", "monthly", controller.signal)).rejects.toThrow("Query cancelled");
+  await expect(queryWindowOverview(db, "UTC", null, "monthly", controller.signal)).rejects.toThrow("Query cancelled");
   expect(statements).toBe(2);
 });
 
@@ -174,12 +176,13 @@ test("agents with equal shares keep the order they first appear in, and an empty
   // Same slot, against alphabetical order; plus one row on each side of the window.
   const events = [event("zed", now - 60_000), event("amp", now - 50_000), event("late", now + DAY), event("old", now - DAY - 1)];
   await mergePeerEvents(fx.db, "direct-a", "a", events, () => {});
-  const overview = await queryWindowOverview(fx.db, "UTC", 1, "cost", "hourly");
-  expect(overview.byClient.map((c) => c.key)).toEqual(["zed", "amp"]);
+  const overview = await queryWindowOverview(fx.db, "UTC", 1, "hourly");
+  for (const metric of ["cost", "tokens"] as const)
+    expect(rankClients(overview.byClient, metric).map((c) => c.key)).toEqual(["zed", "amp"]);
   expect(overview.sessions).toBe(2);
 
   setSystemTime(now + 40 * DAY);
-  expect(await queryWindowOverview(fx.db, "UTC", 1, "cost", "hourly")).toEqual({
+  expect(await queryWindowOverview(fx.db, "UTC", 1, "hourly")).toEqual({
     totals: {
       inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
       messages: 0, cost: 0, hitRate: 0, costCoverage: 0,
@@ -248,13 +251,13 @@ test("all-history reads scan the table; bounded windows use the time index", asy
       return fx.db.getAllAsync(sql, params);
     },
   } as unknown as typeof fx.db;
-  await queryWindowOverview(db, "UTC", null, "cost", "monthly");
+  await queryWindowOverview(db, "UTC", null, "monthly");
   await queryModels(db, null, null);
-  await queryGranularityMax(db, "UTC", "daily", "cost");
+  await queryGranularityMax(db, "UTC", "daily");
   expect(plans.length).toBeGreaterThan(0);
   for (const plan of plans) expect(plan).not.toContain("usage_events_occurred_idx");
   plans.length = 0;
-  await queryWindowOverview(db, "UTC", 30, "cost", "daily");
+  await queryWindowOverview(db, "UTC", 30, "daily");
   await queryModels(db, 30, null);
   for (const plan of plans) expect(plan).toContain("usage_events_occurred_idx");
 });
