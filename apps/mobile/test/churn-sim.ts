@@ -3,7 +3,8 @@
  * reporter handler and phone driver over SQLite. On top of new usage and
  * repricing, whole days are pruned, rows move between days, a price outage
  * zeroes days and is undone, connections drop, passes are killed mid-way,
- * snapshots expire and saved progress is read by the previous app version.
+ * snapshots expire, the machine clock jumps, rows sit on day boundaries or go
+ * back where they came from, and saved progress is read by the previous app.
  * Several times per seed a day passes, a daily reconciliation completes, and
  * the mirror must hold every machine row exactly, plus only pruned ones.
  */
@@ -20,7 +21,6 @@ const base = JSON.parse(
   readFileSync(join(import.meta.dir, "../../reporter/fixtures/tokscale-events.jsonl"), "utf8").split("\n")[0]!,
 );
 const DAY = 86_400_000;
-const PROGRESS = "direct_backfill_direct-sim";
 type Row = Record<string, unknown> & { timestamp: number };
 
 /** What the run exercised; a green result with zeros here proves nothing. */
@@ -40,6 +40,9 @@ export interface ChurnOptions {
   /** Another version of the phone driver to alternate with (local fuzzing). */
   other?: { pull: typeof pullDirectFromMachines; httpLiveApiFor: typeof httpLiveApiFor };
   otherShare?: number;
+  /** Several machines can share one mirror. */
+  slug?: string;
+  mirror?: ReturnType<typeof mirrorFixture>;
   /** Whether outages end with the old prices back. Apps that keep vouching
    * for days they have since overwritten do not survive that. */
   reverts?: boolean;
@@ -48,14 +51,21 @@ export interface ChurnOptions {
 }
 
 export async function simulateChurn(seed: number, options: ChurnOptions): Promise<ChurnCounts> {
+  const slug = options.slug ?? "sim";
+  const url = `http://${slug}:8787`;
+  const environmentId = `direct-${slug}`;
+  const PROGRESS = `direct_backfill_${environmentId}`;
   let state = seed;
   const r = () => {
     state = (state * 1_664_525 + 1_013_904_223) >>> 0;
     return state / 2 ** 32;
   };
   const counts: ChurnCounts = { plannedRanges: 0, resumedPlans: 0, completedPlans: 0, expiredPlans: 0, downgradedPlans: 0, drops: 0, kills: 0, checks: 0 };
-  const config = configSchema.parse({ environmentSlug: "sim", environmentName: "Sim" });
+  const config = configSchema.parse({ environmentSlug: slug, environmentName: slug });
   let clock = Date.UTC(2026, 5, 1);
+  /** How far the machine clock is off: a clock set wrong, local time taken for UTC. */
+  let skew = 0;
+  const machineNow = () => clock + skew;
   let pin = config.tokscalePin;
   const rows = new Map<string, Row>();
   const pruned = new Set<string>();
@@ -74,11 +84,11 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
   const someDay = () => Math.floor(clock / DAY) - Math.floor(r() * 45);
 
   const metrics = new SystemMetricHistory(async () => ({
-    capturedAtMs: clock, cpuLoadPct: 10, cpuTempC: null, ramUsedPct: 50, ramTempC: null, gpuUtilPct: null, gpuTempC: null,
-  }), () => clock);
+    capturedAtMs: machineNow(), cpuLoadPct: 10, cpuTempC: null, ramUsedPct: 50, ramTempC: null, gpuUtilPct: null, gpuTempC: null,
+  }), machineNow);
   const handlerFor = () =>
     (options.serve ?? createLiveFetch)({
-      config: { ...config, tokscalePin: pin }, now: () => clock, metrics, exporterCheck: async () => pin,
+      config: { ...config, tokscalePin: pin }, now: machineNow, metrics, exporterCheck: async () => pin,
       exporterScan: async () => [...rows.values()].map((row) => JSON.stringify(row)).join("\n"), usage: async () => [],
     });
   let handler = handlerFor();
@@ -98,9 +108,9 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     if (response.status === 410 && progress()?.days) counts.expiredPlans++;
     return response;
   }) as unknown as typeof fetch;
-  const api = httpLiveApiFor("http://sim:8787", fetchImpl);
-  const otherApi = options.other?.httpLiveApiFor("http://sim:8787", fetchImpl);
-  const fx = mirrorFixture();
+  const api = httpLiveApiFor(url, fetchImpl);
+  const otherApi = options.other?.httpLiveApiFor(url, fetchImpl);
+  const fx = options.mirror ?? mirrorFixture();
   const progress = () => {
     const row = fx.native.query("select value from kv where key=?").get(PROGRESS) as { value: string } | null;
     return row ? JSON.parse(row.value) : null;
@@ -110,10 +120,10 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     for (let i = 0; i < 4; i++) {
       add(clock - r() * 60_000);
       clock += 31_000;
-      await handler(new Request("http://sim:8787/live/events?limit=1&force=1"));
+      await handler(new Request(`${url}/live/events?limit=1&force=1`));
     }
   };
-  await addDirectMachine(fx.db, "http://sim:8787", { apiFor: () => api, now: () => clock });
+  await addDirectMachine(fx.db, url, { apiFor: () => api, now: () => clock });
 
   /** One pass that may fail the ways passes fail; anything else throws. */
   const pass = async (extra: DirectPullOptions, risky: boolean): Promise<boolean> => {
@@ -142,7 +152,7 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     const rangesBefore = counts.plannedRanges;
     try {
       const [status] = await pull(fx.db, {
-        apiFor: () => (other ? otherApi! : api), now: () => clock, pageRows: options.pageRows, pingRetryWindowMs: 0, signal: abort.signal, ...extra,
+        apiFor: () => (other ? otherApi! : api), now: () => clock, pageRows: options.pageRows, pingRetryWindowMs: 0, environmentId, signal: abort.signal, ...extra,
       });
       if (!status) return true;
       if (status.state !== "live" && !expected) throw new Error(`seed ${seed}: ${status.state} ${status.error}`);
@@ -158,6 +168,7 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
   };
 
   const outages: { day: number; costs: Map<string, unknown> }[] = [];
+  const moves: [key: string, home: number][] = [];
   const bumpAt = 28 + Math.floor(r() * 10);
   while (!(await pass({}, true)));
   for (let step = 0; step < 40; step++) {
@@ -180,8 +191,18 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
           // Pruned before the phone saw its new key: the old one is history.
           if (key.startsWith("re-")) pruned.add(key.slice(3));
         }
-      } else for (const [key, row] of inDay.slice(0, 3)) rows.set(key, { ...row, timestamp: Math.floor(clock - 1000 - r() * 30 * DAY) });
+      } else
+        for (const [key, row] of inDay.slice(0, 3)) {
+          moves.push([key, row.timestamp]);
+          const to = Math.floor(clock - 1000 - r() * 30 * DAY);
+          // Sometimes the first or last instant of a UTC day.
+          const midnight = Math.floor(to / DAY) * DAY;
+          rows.set(key, { ...row, timestamp: r() < 0.5 ? to : midnight - (r() < 0.5 ? 1 : 0) });
+        }
     }
+    if (r() < 0.2 && options.reverts !== false)
+      for (const [key, home] of moves.splice(0, 3)) if (rows.has(key)) rows.set(key, { ...rows.get(key)!, timestamp: home });
+    if (r() < 0.06) skew = [0, 3_600_000, -3_600_000, 5.5 * 3_600_000, -30 * 3_600_000][Math.floor(r() * 5)]!;
     if (r() < 0.12) await rescan();
     if (step === bumpAt) {
       pin = "9.0.0";
@@ -199,6 +220,7 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     );
     if (step % 10 !== 9) continue;
 
+    skew = 0;
     // Finish what is open, then let one daily reconciliation run start to end.
     for (const wait of [0, 25 * 3_600_000]) {
       clock += wait;
@@ -212,10 +234,10 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     while (!(await pass({}, false)));
     counts.checks++;
     const mirror = new Map(
-      (fx.native.query("select event_id, cost, occurred_at_ms as at from usage_events").all() as { event_id: string; cost: string; at: number }[])
+      (fx.native.query("select event_id, cost, occurred_at_ms as at from usage_events where environment_id=?").all(environmentId) as { event_id: string; cost: string; at: number }[])
         .map((row) => [row.event_id, row]),
     );
-    const id = (key: string) => liveEventId("sim", String(base.client), key);
+    const id = (key: string) => liveEventId(slug, String(base.client), key);
     for (const [key, row] of rows) {
       const held = mirror.get(id(key));
       if (!held || Number(held.cost) !== row["cost"] || held.at !== row.timestamp)
@@ -225,6 +247,6 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     for (const key of pruned) mirror.delete(id(key));
     if (mirror.size) throw new Error(`seed ${seed} step ${step}: ${mirror.size} rows the machine never pruned`);
   }
-  fx.native.close();
+  if (!options.mirror) fx.native.close();
   return counts;
 }

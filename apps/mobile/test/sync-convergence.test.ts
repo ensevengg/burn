@@ -164,3 +164,14 @@ test("reconciling only changed days converges through prunes, moves, outages, dr
   for (const name of ["resumedPlans", "completedPlans", "expiredPlans", "downgradedPlans", "drops", "kills"] as const)
     expect({ name, ran: total[name]! > 0 }).toEqual({ name, ran: true });
 }, 120_000);
+
+test("two machines reconcile changed days on one mirror without touching each other", async () => {
+  const mirror = mirrorFixture();
+  const runs = await Promise.all([
+    simulateChurn(11, { pageRows: 25, slug: "one", mirror }),
+    simulateChurn(12, { pageRows: 25, slug: "two", mirror }),
+  ]);
+  for (const counts of runs) expect(counts).toMatchObject({ checks: 4 });
+  expect(runs[0]!.plannedRanges * runs[1]!.plannedRanges).toBeGreaterThan(0);
+  mirror.native.close();
+}, 120_000);
