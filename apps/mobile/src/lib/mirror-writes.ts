@@ -180,45 +180,67 @@ export async function dropSupersededEvents(
     "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
   ];
   const content = fields.join(", ");
+  const of = (alias: string) => fields.map((f) => `${alias}.${f}`).join(", ");
   const same = (a: string, b: string) => fields.map((f) => `${a}.${f} = ${b}.${f}`).join(" and ");
+  // A first sync tracks its whole history and has nothing older to retire.
+  // Reading every tracked row would cost more than one scan that finds out.
+  const tracked = await db.getFirstAsync<{ n: number }>(
+    "select count(*) as n from reconcile_new_events where environment_id = ?",
+    [environmentId],
+  );
+  if (
+    (tracked?.n ?? 0) > 5_000 &&
+    (await db.getFirstAsync(
+      "select 1 from usage_events where environment_id = ? and parser_version <> ? limit 1",
+      [environmentId, parserVersion],
+    )) === null
+  ) {
+    await forgetReconciliation(db, environmentId);
+    return 0;
+  }
+  // Starts from the inserted rows, usually few, and reads only their sessions:
+  // no other row can have a replacement. `cross join` pins that order, since
+  // the tables carry no statistics the planner could choose it by.
   // Within a content group, old rows sharing an inserted row's instant are
   // paired first (re-keys that keep their timestamp), then the rest in time
   // order (re-keys that shift every timestamp alike), so the compacted sibling
   // is the one kept whichever order the two events had.
   const result = await db.runAsync(
-    `with inserted as (
-       select u.event_id, u.occurred_at_ms, ${fields.map((f) => `u.${f}`).join(", ")}
+    `with inserted as materialized (
+       select u.occurred_at_ms, ${of("u")}
        from reconcile_new_events as tracked
-       join usage_events as u on u.event_id = tracked.event_id
+       cross join usage_events as u on u.event_id = tracked.event_id
        where tracked.environment_id = ?1 and u.environment_id = ?1 and u.parser_version = ?2
      ),
-     candidates as (
-       select old.event_id, old.occurred_at_ms, ${fields.map((f) => `old.${f}`).join(", ")},
-         exists (
-           select 1 from inserted
-           where ${same("inserted", "old")} and inserted.occurred_at_ms = old.occurred_at_ms
-         ) as same_instant
-       from usage_events as old
-       where old.environment_id = ?1 and old.parser_version <> ?2
-         and exists (
-           select 1 from reconcile_sessions as reported
-           where reported.environment_id = ?1
-             and reported.client = old.client
-             and reported.session_id = old.session_id)
+     sessions as materialized (
+       select client, session_id
+       from (select distinct client, session_id from inserted) as i
+       where exists (
+         select 1 from reconcile_sessions as reported
+         where reported.environment_id = ?1
+           and reported.client = i.client
+           and reported.session_id = i.session_id)
+     ),
+     replacements as materialized (
+       select ${content}, count(*) as available from inserted group by ${content}
      ),
      stale as (
-       select event_id, ${content},
+       select old.rowid as row, replacements.available,
          row_number() over (
-           partition by ${content}
-           order by same_instant desc, occurred_at_ms, event_id) as nth
-       from candidates
-     ),
-     replacements as (
-       select ${content}, count(*) as available from inserted group by ${content}
+           partition by ${of("old")}
+           order by exists (
+             select 1 from inserted
+             where ${same("inserted", "old")} and inserted.occurred_at_ms = old.occurred_at_ms
+           ) desc, old.occurred_at_ms, old.event_id) as nth
+       from sessions
+       cross join usage_events as old
+         on old.environment_id = ?1
+           and old.session_id = sessions.session_id
+           and old.client = sessions.client
+       cross join replacements on ${same("replacements", "old")}
+       where old.parser_version <> ?2
      )
-     delete from usage_events where event_id in (
-       select stale.event_id from stale join replacements using (${content})
-       where stale.nth <= replacements.available)`,
+     delete from usage_events where rowid in (select row from stale where nth <= available)`,
     [environmentId, parserVersion],
   );
   await forgetReconciliation(db, environmentId);
