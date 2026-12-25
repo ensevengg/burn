@@ -46,6 +46,9 @@ export interface ChurnOptions {
   /** Whether outages end with the old prices back. Apps that keep vouching
    * for days they have since overwritten do not survive that. */
   reverts?: boolean;
+  /** Whether the machine clock jumps. Reporters without the pageable-after-
+   * rollback fix answer 410 to every second page then. */
+  clockJumps?: boolean;
   /** Another version of the reporter handler to serve with. */
   serve?: typeof createLiveFetch;
 }
@@ -202,7 +205,7 @@ export async function simulateChurn(seed: number, options: ChurnOptions): Promis
     }
     if (r() < 0.2 && options.reverts !== false)
       for (const [key, home] of moves.splice(0, 3)) if (rows.has(key)) rows.set(key, { ...rows.get(key)!, timestamp: home });
-    if (r() < 0.06) skew = [0, 3_600_000, -3_600_000, 5.5 * 3_600_000, -30 * 3_600_000][Math.floor(r() * 5)]!;
+    if (options.clockJumps !== false && r() < 0.06) skew = [0, 3_600_000, -3_600_000, 5.5 * 3_600_000, -30 * 3_600_000][Math.floor(r() * 5)]!;
     if (r() < 0.12) await rescan();
     if (step === bumpAt) {
       pin = "9.0.0";
