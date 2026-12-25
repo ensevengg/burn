@@ -42,6 +42,20 @@ function timeSlices(): () => Promise<void> | null {
       : new Promise((resolve) => setImmediate(() => { start = performance.now(); resolve(); }));
 }
 
+/** Whether a row's client is one of `patterns` (a trailing `*` matches any rest). */
+export function clientMatcher(patterns: string[]): (client: string) => boolean {
+  const known = new Map<string, boolean>();
+  return (client) => {
+    let match = known.get(client);
+    if (match === undefined) {
+      match = patterns.some((pattern) =>
+        pattern.endsWith("*") ? client.startsWith(pattern.slice(0, -1)) : client === pattern);
+      known.set(client, match);
+    }
+    return match;
+  };
+}
+
 /** Turns the exporter's full output into ordered machine events and their
  * content hash, redoing only what changed since the previous output.
  *
@@ -51,6 +65,9 @@ function timeSlices(): () => Promise<void> | null {
  * remembered by SHA-256: exact, for any practical purpose, without holding a
  * second copy of the output. Only the latest output's lines are remembered,
  * and a failed read leaves the memory as it was.
+ *
+ * An output may also cover only some clients (`replaces`): the previous
+ * output's events of every other client then stay as they were.
  *
  * Calls must not overlap: the caller runs one scan at a time. */
 export class EventRows {
@@ -66,6 +83,7 @@ export class EventRows {
     pin: string,
     isLocal?: IsLocalProvider,
     localSignature = "",
+    replaces?: (client: string) => boolean,
   ): Promise<{ events: MachineEventInput[]; contentHash: string }> {
     const turn = timeSlices();
     // Everything besides the line that shapes a mapped event: the offset
@@ -74,6 +92,21 @@ export class EventRows {
     const known = context === this.context ? this.lines : new Map<string, MachineEventInput>();
     const lines = new Map<string, MachineEventInput>();
     let events: MachineEventInput[] = [];
+    if (replaces) {
+      if (context !== this.context) throw new Error("the kept rows were mapped under different conditions");
+      // `hashed` is the previous result, in its final order.
+      for (const [index, event] of this.hashed.entries()) {
+        if (!replaces(event.client)) events.push(event);
+        const pause = index % 1_024 === 0 ? turn() : null;
+        if (pause) await pause;
+      }
+      let index = 0;
+      for (const [key, event] of this.lines) {
+        if (!replaces(event.client)) lines.set(key, event);
+        const pause = ++index % 1_024 === 0 ? turn() : null;
+        if (pause) await pause;
+      }
+    }
     let number = 0;
     for (const line of outputLines(output)) {
       number++;
@@ -86,6 +119,7 @@ export class EventRows {
         // A fallback key counts the session's other keyless rows, so the
         // line alone does not determine the event.
         if (!row.dedup_key) {
+          if (replaces) throw new Error(`burn-events line ${number} has no dedup_key`);
           lines.clear();
           const text = typeof output === "string" ? output : Buffer.concat(output).toString("utf8");
           events = exportRowsToMachineInputs(parseEventsJsonl(text), pin, isLocal);
@@ -93,6 +127,8 @@ export class EventRows {
         }
         event = exportRowToMachineInput(row, pin, isLocal);
       }
+      if (replaces && !replaces(event.client))
+        throw new Error(`burn-events line ${number} is from a client that was not asked for`);
       lines.set(key, event);
       events.push(event);
       // Reading the clock costs more than reusing a line.

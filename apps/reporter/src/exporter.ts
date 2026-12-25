@@ -10,6 +10,7 @@
  */
 import { platform } from "node:os";
 import { dirname, join } from "node:path";
+import { z } from "zod";
 import { configDir } from "./config.js";
 import { spawnRunner, spawnRunnerChunks, TokscaleError, type Runner } from "./tokscale.js";
 
@@ -124,6 +125,42 @@ export function assertExporterMatchesPin(version: string, pin: string): void {
   }
 }
 
+export const SCAN_GROUPS_CAPABILITY = "scan-groups-v1";
+
+const sourceStateSchema = z.object({
+  /** Prices, settings, timezone and parser version, shared by all rows. */
+  common: z.string().min(1),
+  /** Sources that belong to no group. */
+  other: z.string().min(1),
+  groups: z.array(z.object({
+    name: z.string().min(1),
+    /** `client` values of the group's rows; a trailing `*` matches any rest. */
+    clients: z.array(z.string().min(1)).min(1),
+    fingerprint: z.string().min(1),
+  })),
+});
+/** Source fingerprints per scan group: tools the exporter can re-read alone. */
+export type SourceState = z.infer<typeof sourceStateSchema>;
+export type ScanGroup = SourceState["groups"][number];
+
+/** Needs the `scan-groups-v1` capability; null scans without groups. */
+export async function exporterSourceState(): Promise<SourceState | null> {
+  try {
+    const runner = await resolveExporter();
+    const { stdout } = await spawnRunner(runner, ["--fingerprints"], 60_000);
+    return sourceStateSchema.parse(JSON.parse(stdout));
+  } catch {
+    return null;
+  }
+}
+
+/** Limits a scan to some groups. The exporter refuses if `common` no longer
+ * holds, because the rows kept from earlier would not agree with new ones. */
+export interface GroupScan {
+  groups: ScanGroup[];
+  common: string;
+}
+
 /** Cheap source-generation probe; null falls back to an uncached scan. */
 export async function exporterFingerprint(): Promise<string | null> {
   try {
@@ -138,10 +175,11 @@ export async function exporterFingerprint(): Promise<string | null> {
   }
 }
 
-/** Full scan through the exporter; returns its raw JSONL stdout as byte chunks. */
-export async function fetchEventsJsonl(sinceMs: number, timeoutMs = 300_000): Promise<Buffer[]> {
+/** Scan through the exporter; returns its raw JSONL stdout as byte chunks. */
+export async function fetchEventsJsonl(sinceMs: number, timeoutMs = 300_000, only?: GroupScan): Promise<Buffer[]> {
   const runner = await resolveExporter();
   const args = sinceMs > 0 ? ["--since-ms", String(sinceMs)] : [];
+  if (only) args.push("--groups", only.groups.map((group) => group.name).join(","), "--expect-common", only.common);
   try {
     return (await spawnRunnerChunks(runner, args, timeoutMs)).chunks;
   } catch (err) {

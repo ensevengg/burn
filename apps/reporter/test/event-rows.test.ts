@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { EventRows, type ExporterOutput } from "../src/event-rows.js";
+import { clientMatcher, EventRows, type ExporterOutput } from "../src/event-rows.js";
 import { exportRowsToMachineInputs, parseEventsJsonl, type IsLocalProvider } from "../src/events.js";
 
 /** What a scan did before rows were reused: everything, from scratch. */
@@ -150,4 +150,50 @@ test("a long read lets waiting requests run", async () => {
   await new EventRows().read(text, "1.0.0");
   clearInterval(timer);
   expect(turns).toBeGreaterThan(2);
+});
+
+test("replacing some clients' rows gives what a scan of everything gives", async () => {
+  const clients = ["claude", "cc-mirror/a", "codex", "openclaw", "pi"];
+  const groups = [["claude", "cc-mirror/*"], ["codex", "openclaw"], ["pi"]];
+  let random = 7;
+  const pick = (below: number) => ((random = (random * 48_271) % 2_147_483_647) % below);
+  let next = 0;
+  // Colliding times and keys across clients: order has to come out the same.
+  const make = (client: string) =>
+    line(next++, { client, timestamp: 1_725_599_000_000 + pick(400), dedup_key: `k${pick(900)}` });
+  const files = new Map(clients.map((client) => [client, Array.from({ length: 700 }, () => make(client))]));
+  const output = (names: string[]) => names.flatMap((name) => files.get(name)!).join("\n") + "\n";
+  const rows = new EventRows();
+  await rows.read(output(clients), "1.0.0");
+  for (let round = 0; round < 40; round++) {
+    const changed = groups.filter(() => pick(2) === 0);
+    const matches = clientMatcher(changed.flat());
+    const names = clients.filter(matches);
+    for (const name of names) {
+      const lines = files.get(name)!;
+      if (pick(9) === 0) lines.length = 0;
+      lines.splice(pick(lines.length + 1), pick(30), ...Array.from({ length: pick(30) }, () => make(name)));
+    }
+    const actual = await rows.read(chunked(output(names)), "1.0.0", undefined, "", matches);
+    const expected = fromScratch(output(clients), "1.0.0");
+    expect(JSON.stringify(actual.events)).toBe(JSON.stringify(expected.events));
+    expect(actual.contentHash).toBe(expected.contentHash);
+  }
+});
+
+test("rows that do not fit the kept ones are refused and change nothing", async () => {
+  const rows = new EventRows();
+  const lines = history(60);
+  await rows.read(lines.join("\n"), "1.0.0");
+  const codex = clientMatcher(["codex"]);
+  const refused = (text: string, pin = "1.0.0", signature = "") =>
+    expect(rows.read(text, pin, undefined, signature, codex)).rejects.toThrow();
+  await refused(line(1), "2.0.0"); // the kept rows carry the old pin
+  await refused(line(1), "1.0.0", "homelab"); // or the old providers
+  await refused(line(0)); // a claude row
+  await refused(line(1, { dedup_key: null })); // its key may count kept rows
+  await refused("{bad");
+  const left = lines.filter((text) => !codex((JSON.parse(text) as { client: string }).client));
+  const actual = await rows.read("", "1.0.0", undefined, "", codex);
+  expect(actual.contentHash).toBe(fromScratch(left.join("\n"), "1.0.0").contentHash);
 });
