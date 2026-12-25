@@ -749,6 +749,32 @@ test("/live/digests lists one digest per UTC day and only a changed day's digest
   expect(() => parseLiveDigestsPage({ ...second, days: [[5]] })).toThrow("expected [day, digest]");
 });
 
+test("a snapshot taken after the clock was set back stays pageable", async () => {
+  let time = Date.parse("2026-09-07T10:05:00.000Z");
+  let scans = 0;
+  const fetch = createLiveFetch(deps({
+    now: () => time,
+    exporterScan: async () => {
+      scans++;
+      return ["a", "b", "c"].map((key, i) => JSON.stringify({ ...EXPORTER_ROW_WITH_KEY, dedup_key: key, timestamp: 1000 + i, cost: scans })).join("\n");
+    },
+  }));
+  const page = async (query: string) => {
+    const response = await fetch(new Request(`http://machine/live/events?since=0&limit=1${query}`));
+    return { status: response.status, body: (await response.json()) as { nextCursor: string } };
+  };
+  for (let i = 0; i < 3; i++) {
+    await page("&force=1");
+    time += 1000;
+  }
+  time -= 3_600_000;
+  for (let i = 0; i < 3; i++) {
+    const first = await page("&force=1");
+    expect((await page(`&cursor=${encodeURIComponent(first.body.nextCursor)}`)).status).toBe(200);
+    time += 1000;
+  }
+});
+
 test("a scan that keeps failing is retried less and less often by the warm timer", async () => {
   const { MachineSnapshots } = await import("../src/snapshots");
   let time = 0;
