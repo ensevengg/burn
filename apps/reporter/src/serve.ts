@@ -18,7 +18,7 @@ import {
   type MachineQuotaInput,
 } from "@burn/sync-api";
 import { ControlError, PowerModeController } from "./power-mode.js";
-import { PeerDirectory } from "./peers.js";
+import { PeerDirectory, PROBE_HEADER, PROBE_HEADERS } from "./peers.js";
 import { pairingLink, renderQr } from "./pair.js";
 import { configPath, loadOrInitConfig, reporterPort, type BurnConfig } from "./config.js";
 import {
@@ -258,6 +258,7 @@ export function createLiveFetch(
     if (req.method !== "GET") return jsonResponse({ error: "GET only" }, 405);
     switch (path) {
       case "/ping":
+        if (!req.headers.has(PROBE_HEADER)) snapshots.wake();
         return jsonResponse(await pingPayload());
       case "/live/events": {
         try {
@@ -532,7 +533,7 @@ export async function superviseLiveServer(
   const detect = options.detect ?? tailscaleIp;
   const start = options.start ?? startLiveServer;
   const selfCheck = options.selfCheck ?? ((url: string) =>
-    fetch(`${url}/ping`, { signal: AbortSignal.timeout(5_000) }).then((res) => res.ok, () => false));
+    fetch(`${url}/ping`, { headers: PROBE_HEADERS, signal: AbortSignal.timeout(5_000) }).then((res) => res.ok, () => false));
   let failedChecks = 0;
   // One history across rebinds: the phone's 24-hour health view survives.
   const deps = { ...options.deps, metrics: options.deps?.metrics ?? new SystemMetricHistory() };

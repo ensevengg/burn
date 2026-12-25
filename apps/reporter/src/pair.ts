@@ -6,6 +6,7 @@
  */
 import { renderUnicodeCompact } from "uqr";
 import { loadOrInitConfig, reporterPort } from "./config.js";
+import { PROBE_HEADERS } from "./peers.js";
 import { tailscaleIp } from "./serve.js";
 
 export function pairingLink(url: string): string {
@@ -25,7 +26,7 @@ export function renderQr(text: string, color: boolean): string {
 async function answers(url: string, attempts: number): Promise<boolean> {
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      const response = await fetch(`${url}/ping`, { signal: AbortSignal.timeout(2_000) });
+      const response = await fetch(`${url}/ping`, { headers: PROBE_HEADERS, signal: AbortSignal.timeout(2_000) });
       if (response.ok) return true;
     } catch {
       /* not up yet */
