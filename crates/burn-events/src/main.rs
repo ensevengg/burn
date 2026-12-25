@@ -25,16 +25,24 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokscale_core::pricing::PricingService;
 use tokscale_core::scanner::{scan_all_clients_with_scanner_settings, ScanResult, ScannerSettings};
-use tokscale_core::{paths, LocalParseOptions, UnifiedMessage, WorkspaceLabeler};
+use tokscale_core::sessions::synthetic::normalize_synthetic_gateway_fields;
+use tokscale_core::{paths, ClientId, LocalParseOptions, UnifiedMessage, WorkspaceLabeler};
 
 const USAGE: &str = "burn-events — emit tokscale UnifiedMessage records as JSONL (burn D2 seam)
 
 Usage: burn-events [--since-ms <epoch-ms>]
+       burn-events --groups <name,...> --expect-common <fingerprint>
        burn-events --fingerprint
+       burn-events --fingerprints
        burn-events --capabilities
        burn-events --version
 
-stdout: one JSON object per line. stderr: scan summary.";
+stdout: one JSON object per line. stderr: scan summary.
+
+--fingerprints prints one JSON object with a fingerprint per scan group: tools
+whose rows can be re-read without the others. --groups emits the rows of those
+groups only, and exits 3 without rows when anything all groups share (prices,
+settings, timezone) no longer matches --expect-common: scan everything then.";
 
 #[derive(Serialize)]
 struct ExportRow<'a> {
@@ -95,14 +103,14 @@ fn cache_savings(pricing: &PricingService, msg: &UnifiedMessage) -> Option<f64> 
 struct Capabilities<'a> {
     protocol: u8,
     tokscale_version: &'a str,
-    capabilities: [&'a str; 2],
+    capabilities: [&'a str; 3],
 }
 
 fn capabilities() -> Capabilities<'static> {
     Capabilities {
         protocol: 2,
         tokscale_version: env!("CARGO_PKG_VERSION"),
-        capabilities: ["fingerprint-v1", "cache-savings-v1"],
+        capabilities: ["fingerprint-v1", "cache-savings-v1", "scan-groups-v1"],
     }
 }
 
@@ -165,6 +173,9 @@ fn content_cmp(a: &UnifiedMessage, b: &UnifiedMessage) -> Ordering {
 fn main() {
     let mut since_ms: Option<i64> = None;
     let mut fingerprint = false;
+    let mut fingerprints = false;
+    let mut groups: Option<Vec<ScanGroup>> = None;
+    let mut expect_common: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -184,6 +195,17 @@ fn main() {
                 return;
             }
             "--fingerprint" => fingerprint = true,
+            "--fingerprints" => fingerprints = true,
+            "--groups" => {
+                groups = args
+                    .next()
+                    .and_then(|names| names.split(',').map(scan_group).collect());
+                if groups.is_none() {
+                    eprintln!("--groups needs known group names\n{USAGE}");
+                    std::process::exit(2);
+                }
+            }
+            "--expect-common" => expect_common = args.next(),
             "--since-ms" => match args.next().and_then(|v| v.parse::<i64>().ok()) {
                 Some(value) => since_ms = Some(value),
                 None => {
@@ -198,8 +220,17 @@ fn main() {
         }
     }
 
-    if fingerprint {
-        match source_fingerprint() {
+    if groups.is_some() != expect_common.is_some() {
+        eprintln!("--groups and --expect-common go together\n{USAGE}");
+        std::process::exit(2);
+    }
+    if fingerprint || fingerprints {
+        let result = if fingerprints {
+            group_fingerprints()
+        } else {
+            source_fingerprint()
+        };
+        match result {
             Ok(value) => {
                 println!("{value}");
                 return;
@@ -215,26 +246,65 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    if let Err(err) = rt.block_on(run(since_ms)) {
-        eprintln!("[burn-events] fatal: {err}");
-        std::process::exit(1);
+    match rt.block_on(run(since_ms, groups.zip(expect_common))) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("[burn-events] prices, settings or timezone changed: scan everything");
+            std::process::exit(SHARED_INPUTS_CHANGED);
+        }
+        Err(err) => {
+            eprintln!("[burn-events] fatal: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
-async fn run(since_ms: Option<i64>) -> Result<(), String> {
+/// Emits every row, or only those of `only`'s groups. `Ok(false)`: nothing was
+/// emitted, because the shared inputs no longer have the expected fingerprint
+/// and rows of the other groups would not agree with these.
+async fn run(
+    since_ms: Option<i64>,
+    only: Option<(Vec<ScanGroup>, String)>,
+) -> Result<bool, String> {
     let started = Instant::now();
     let pricing = PricingService::get_or_init().await?;
+
+    let scanner_settings = load_scanner_settings();
+    // Checked after loading both: `get_or_init` itself may have just
+    // downloaded new price lists.
+    if let Some((_, expected)) = &only {
+        if common_fingerprint()? != *expected {
+            return Ok(false);
+        }
+    }
+    let grouped = only.is_some();
 
     let options = LocalParseOptions {
         // Same env-root overrides the tokscale CLI honors by default (CLI
         // main.rs: env roots are on whenever no --home is pinned).
         use_env_roots: true,
-        scanner_settings: load_scanner_settings(),
+        scanner_settings,
+        clients: only.map(|(groups, _)| {
+            groups
+                .iter()
+                .flat_map(|(_, clients)| clients.iter())
+                .map(|client| client.as_str().to_string())
+                .collect()
+        }),
         ..LocalParseOptions::default()
     };
     let mut messages =
         tokscale_core::parse_local_unified_messages_with_pricing(options, Some(&pricing)).await?;
     let total = messages.len();
+    if grouped {
+        // tokscale's last step on a full scan. It skips this one when clients
+        // are named without "synthetic", and naming that reads every tool.
+        for msg in &mut messages {
+            let raw = msg.model_id.clone();
+            normalize_synthetic_gateway_fields(&mut msg.model_id, &mut msg.provider_id);
+            msg.preserve_pricing_model(&raw);
+        }
+    }
     derive_missing_dedup_keys(&mut messages);
 
     // The labeler is the same core helper the TUI/report use to resolve a
@@ -286,13 +356,59 @@ async fn run(since_ms: Option<i64>) -> Result<(), String> {
         "[burn-events] {emitted} record(s) written, {skipped} skipped (no timestamp), {total} scanned in {:?}",
         started.elapsed()
     );
-    Ok(())
+    Ok(true)
 }
 
-/// Cheap change detector for `--fingerprint`: hashes the metadata (size,
-/// mtime) of every source tokscale would scan plus the settings and pricing
-/// files, so the reporter can reuse a snapshot without re-parsing.
-fn source_fingerprint() -> Result<String, String> {
+/// Tools a rescan may read on their own. Two things make that safe, and both
+/// were checked in tokscale's parse pipeline: a group's rows depend on no other
+/// group's files, and no other lane emits rows under its clients. OpenClaw runs
+/// Codex and mirrors its turns, so tokscale settles those two against each other
+/// and they form one group.
+///
+/// Everything not listed is `other` and always costs a full scan: tools with
+/// ties that are not worth splitting (Copilot, Devin, Antigravity, MiMo,
+/// Codebuff), tools nobody has checked yet, and any a pin bump adds.
+/// `tests/groups.rs` compares grouped scans with full ones.
+const SCAN_GROUPS: [(&str, &[ClientId]); 9] = [
+    ("claude", &[ClientId::Claude]),
+    ("codex", &[ClientId::Codex, ClientId::OpenClaw]),
+    ("opencode", &[ClientId::OpenCode]),
+    ("pi", &[ClientId::Pi]),
+    ("zcode", &[ClientId::Zcode]),
+    ("muse", &[ClientId::Muse]),
+    ("lmstudio", &[ClientId::LmStudio]),
+    ("hermes", &[ClientId::Hermes]),
+    ("grok", &[ClientId::Grok]),
+];
+
+type ScanGroup = (&'static str, &'static [ClientId]);
+
+fn scan_group(name: &str) -> Option<ScanGroup> {
+    SCAN_GROUPS.into_iter().find(|(group, _)| *group == name)
+}
+
+/// The `client` values a group's rows carry; a trailing `*` matches any rest.
+fn row_clients(clients: &[ClientId]) -> Vec<&'static str> {
+    let mut names: Vec<_> = clients.iter().map(|client| client.as_str()).collect();
+    if clients.contains(&ClientId::Claude) {
+        // Claude Code variants, told apart by name.
+        names.push("cc-mirror/*");
+    }
+    names
+}
+
+/// Exit status of a grouped scan whose shared inputs moved.
+const SHARED_INPUTS_CHANGED: i32 = 3;
+
+/// The files every tool's rows come from, split by scan group.
+struct Sources {
+    /// In `SCAN_GROUPS` order.
+    groups: Vec<Vec<PathBuf>>,
+    /// Belonging to no group: a change here needs a full scan.
+    other: Vec<PathBuf>,
+}
+
+fn sources() -> Result<Sources, String> {
     let home = tokscale_core::get_home_dir_string(&None)?;
     let settings = load_scanner_settings();
     // Exhaustive on purpose (no `..`): a pin bump that adds a source kind must
@@ -317,29 +433,103 @@ fn source_fingerprint() -> Result<String, String> {
         devin_dbs,
         copilot_vscode_sessions,
     } = scan_all_clients_with_scanner_settings(&home, &[], true, &settings);
-    let mut sources: Vec<PathBuf> = files.into_iter().flatten().collect();
-    sources.extend(opencode_dbs);
-    sources.extend(copilot_desktop_db);
-    sources.extend(copilot_session_store_db);
-    sources.extend(synthetic_db);
-    sources.extend(kilo_db);
-    sources.extend(hermes_db);
-    sources.extend(goose_db);
-    sources.extend(zed_db);
-    sources.extend(kiro_db);
-    sources.extend(crush_dbs.into_iter().map(|source| source.db_path));
-    sources.extend(zcode_db);
-    sources.extend(cherrystudio_db);
-    sources.extend(openclaw_dbs);
-    sources.extend(micode_dbs);
-    sources.extend(opencode_json_dir);
-    sources.extend(devin_dbs);
-    sources.extend(copilot_vscode_sessions);
 
+    let mut sources = Sources {
+        groups: vec![Vec::new(); SCAN_GROUPS.len()],
+        other: Vec::new(),
+    };
+    for (client, files) in ClientId::iter().zip(files) {
+        sources.of(client).extend(files);
+    }
+    sources.of(ClientId::OpenCode).extend(opencode_dbs);
+    sources.of(ClientId::OpenCode).extend(opencode_json_dir);
+    sources.of(ClientId::Hermes).extend(hermes_db);
+    sources.of(ClientId::Zcode).extend(zcode_db);
+    sources.of(ClientId::OpenClaw).extend(openclaw_dbs);
+    let other = &mut sources.other;
+    other.extend(copilot_desktop_db);
+    other.extend(copilot_session_store_db);
+    other.extend(synthetic_db);
+    other.extend(kilo_db);
+    other.extend(goose_db);
+    other.extend(zed_db);
+    other.extend(kiro_db);
+    other.extend(crush_dbs.into_iter().map(|source| source.db_path));
+    other.extend(cherrystudio_db);
+    other.extend(micode_dbs);
+    other.extend(devin_dbs);
+    other.extend(copilot_vscode_sessions);
+    Ok(sources)
+}
+
+impl Sources {
+    fn of(&mut self, client: ClientId) -> &mut Vec<PathBuf> {
+        match SCAN_GROUPS
+            .iter()
+            .position(|(_, clients)| clients.contains(&client))
+        {
+            Some(group) => &mut self.groups[group],
+            None => &mut self.other,
+        }
+    }
+}
+
+/// Cheap change detector for `--fingerprint`: hashes the metadata (size,
+/// mtime) of every source tokscale would scan plus the settings and pricing
+/// files, so the reporter can reuse a snapshot without re-parsing.
+fn source_fingerprint() -> Result<String, String> {
+    let Sources { groups, other } = sources()?;
+    let mut paths: Vec<PathBuf> = groups.into_iter().flatten().collect();
+    paths.extend(other);
     // Scanner behavior and pricing affect normalized rows even when transcript
     // files are unchanged. Their cache/config files are therefore sources too.
-    sources.extend(config_sources(&paths::get_config_dir(), &paths::get_cache_dir()));
-    fingerprint_paths(&sources)
+    paths.extend(config_sources(&paths::get_config_dir(), &paths::get_cache_dir()));
+    fingerprint_paths(&paths)
+}
+
+/// What every group's rows share: parser version, timezone, settings, prices.
+fn common_fingerprint() -> Result<String, String> {
+    fingerprint_paths(&config_sources(
+        &paths::get_config_dir(),
+        &paths::get_cache_dir(),
+    ))
+}
+
+#[derive(Serialize)]
+struct GroupFingerprint {
+    name: &'static str,
+    clients: Vec<&'static str>,
+    fingerprint: String,
+}
+
+/// `--fingerprints`: the same detector, told apart by what has to be read again.
+fn group_fingerprints() -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Fingerprints {
+        common: String,
+        other: String,
+        groups: Vec<GroupFingerprint>,
+    }
+    // Before the sources, so a list replaced meanwhile shows as a change.
+    let common = common_fingerprint()?;
+    let sources = sources()?;
+    let groups = SCAN_GROUPS
+        .iter()
+        .zip(&sources.groups)
+        .map(|((name, clients), paths)| {
+            Ok(GroupFingerprint {
+                name,
+                clients: row_clients(clients),
+                fingerprint: fingerprint_paths(paths)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let fingerprints = Fingerprints {
+        common,
+        other: fingerprint_paths(&sources.other)?,
+        groups,
+    };
+    serde_json::to_string(&fingerprints).map_err(|err| err.to_string())
 }
 
 /// Files outside the transcripts that change priced output: scanner settings,
@@ -488,6 +678,7 @@ mod tests {
         assert_eq!(value["protocol"], 2);
         assert_eq!(value["capabilities"][0], "fingerprint-v1");
         assert_eq!(value["capabilities"][1], "cache-savings-v1");
+        assert_eq!(value["capabilities"][2], "scan-groups-v1");
     }
 
     /// USD per million tokens; None is a rate the catalog does not publish.
