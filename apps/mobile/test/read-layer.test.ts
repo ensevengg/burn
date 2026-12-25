@@ -1,12 +1,17 @@
 /** The SQL-side aggregates must equal aggregating every event in JS. */
-import { expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import type { MachineEventInput } from "@burn/sync-api";
 import {
-  bucketEvents, eventTokens, queryClients, queryGranularityMax, queryModels, queryWorkspaces,
-  sessionKey, type EventRow,
+  eventTokens, queryClients, queryGranularityMax, queryModels, queryWindowOverview, queryWorkspaces,
 } from "../src/data/repository";
 import { mergePeerEvents } from "../src/lib/mirror-writes";
+import {
+  bucketTotals, eventsBetween, firstDifference, referenceOverview, sessionOf, type ReferenceEvent,
+} from "./event-reference";
 import { mirrorFixture } from "./mirror-fixture";
+
+const DAY = 86_400_000;
+afterEach(() => { setSystemTime(); });
 
 /** Deterministic spread over two DST changes, with awkward identifiers. */
 function history(count: number): MachineEventInput[] {
@@ -41,6 +46,7 @@ function history(count: number): MachineEventInput[] {
       isTurnStart: false,
       durationMs: null,
       cost: (rand() * 0.4).toFixed(6),
+      cacheSavings: [undefined, "unpriced", (rand() - 0.3).toFixed(10)][Math.floor(rand() * 3)],
       costSource: "estimated",
       costIsComplete: rand() < 0.9,
       modelAttributionConflicted: false,
@@ -55,25 +61,16 @@ async function seeded() {
   const events = history(4000);
   for (const [environmentId, slug] of [["direct-a", "a"], ["direct-b", "b"]] as const)
     await mergePeerEvents(fx.db, environmentId, slug, events, () => {});
-  const rows: EventRow[] = (fx.native.query("select * from usage_events").all() as Record<string, unknown>[]).map((r) => ({
-    eventId: String(r["event_id"]), environmentId: String(r["environment_id"]), client: String(r["client"]),
-    providerId: String(r["provider_id"]), modelId: String(r["model_id"]), sessionId: String(r["session_id"]),
-    sessionTitle: null, workspaceLabel: (r["workspace_label"] as string | null) ?? null,
-    occurredAtMs: Number(r["occurred_at_ms"]), inputTokens: Number(r["input_tokens"]),
-    outputTokens: Number(r["output_tokens"]), cacheReadTokens: Number(r["cache_read_tokens"]),
-    cacheWriteTokens: Number(r["cache_write_tokens"]), reasoningTokens: Number(r["reasoning_tokens"]),
-    messageCount: Number(r["message_count"]), durationMs: null, cost: Number(r["cost"]),
-    costSource: "estimated", costIsComplete: Number(r["cost_is_complete"]) === 1,
-  }));
+  const rows = eventsBetween(fx.native, 0, Number.MAX_SAFE_INTEGER);
   return { fx, rows };
 }
 
 test("Explore's grouped queries match a per-event aggregation", async () => {
   const { fx, rows } = await seeded();
   const cases = [
-    [queryModels, (e: EventRow) => e.modelId],
-    [queryClients, (e: EventRow) => e.client],
-    [queryWorkspaces, (e: EventRow) => e.workspaceLabel ?? "(no workspace)"],
+    [queryModels, (e: ReferenceEvent) => e.modelId],
+    [queryClients, (e: ReferenceEvent) => e.client],
+    [queryWorkspaces, (e: ReferenceEvent) => e.workspaceLabel ?? "(no workspace)"],
   ] as const;
   for (const environmentId of [null, "direct-b"]) {
     const scoped = rows.filter((e) => environmentId === null || e.environmentId === environmentId);
@@ -87,7 +84,7 @@ test("Explore's grouped queries match a per-event aggregation", async () => {
         expect(row.inputTokens).toBe(own.reduce((sum, e) => sum + e.inputTokens, 0));
         expect(row.messages).toBe(own.reduce((sum, e) => sum + e.messageCount, 0));
         expect(row.cost).toBeCloseTo(own.reduce((sum, e) => sum + e.cost, 0), 6);
-        expect(row.sessions).toBe(new Set(own.map(sessionKey)).size);
+        expect(row.sessions).toBe(new Set(own.map(sessionOf)).size);
         expect(row.providers).toEqual([...new Set(own.map((e) => e.providerId))].sort());
         expect(row.clients).toEqual([...new Set(own.map((e) => e.client))].sort());
         expect(row.costCoverage).toBeCloseTo(own.filter((e) => e.costIsComplete).length / own.length, 12);
@@ -110,7 +107,7 @@ test("the historical peak from 15-minute slots equals bucketing every event, in 
   const { fx, rows } = await seeded();
   for (const zone of ["Asia/Kolkata", "America/New_York", "Asia/Kathmandu", "Australia/Lord_Howe", "Pacific/Chatham", "UTC"]) {
     for (const granularity of ["hourly", "daily", "monthly", "yearly"] as const) {
-      const expected = bucketEvents(rows, zone, granularity);
+      const expected = bucketTotals(rows, zone, granularity);
       const tokens = Math.max(...[...expected.values()].map((b) => b.tokens));
       const cost = Math.max(...[...expected.values()].map((b) => b.cost));
       expect(await queryGranularityMax(fx.db, zone, granularity, "tokens")).toBe(tokens);
@@ -119,4 +116,73 @@ test("the historical peak from 15-minute slots equals bucketing every event, in 
   }
   const empty = mirrorFixture();
   expect(await queryGranularityMax(empty.db, "UTC", "daily", "cost")).toBe(0);
+});
+
+test("the overview equals aggregating every event, in any zone, window and granularity", async () => {
+  const { fx } = await seeded();
+  // Mid-slot, inside New York's fall-back day and just after Kolkata's midnight.
+  const now = Date.parse("2026-11-01T18:37:12.345Z");
+  setSystemTime(now);
+  const zones = [
+    "Asia/Kolkata", "Asia/Kathmandu", "Australia/Lord_Howe", "America/New_York", "America/St_Johns", "Pacific/Chatham", "UTC",
+  ];
+  for (const days of [1, 7, 30, 365, null]) {
+    const events = eventsBetween(fx.native, days === null ? 0 : now - days * DAY, now + DAY);
+    expect(events.length).toBeGreaterThan(0);
+    for (const zone of zones)
+      for (const [granularity, metric] of [["hourly", "cost"], ["daily", "tokens"], ["monthly", "cost"], ["yearly", "tokens"]] as const) {
+        const actual = await queryWindowOverview(fx.db, zone, days, metric, granularity);
+        const difference = firstDifference(actual, referenceOverview(events, zone, metric, granularity));
+        expect(`${zone} ${days} ${granularity} ${difference}`).toBe(`${zone} ${days} ${granularity} null`);
+      }
+  }
+});
+
+test("the overview is one statement returning grouped rows, and honours cancellation", async () => {
+  const { fx } = await seeded();
+  setSystemTime(new Date("2026-11-10T00:00:00Z"));
+  let statements = 0;
+  const controller = new AbortController();
+  const db = {
+    getAllAsync: (sql: string, params: never[]) => {
+      statements++;
+      return fx.db.getAllAsync(sql, params);
+    },
+  } as unknown as typeof fx.db;
+  const before = fx.readRows;
+  await queryWindowOverview(db, "UTC", 1, "cost", "hourly");
+  // A page committed between two reads could give totals from one mirror
+  // state and session counts from another.
+  expect(statements).toBe(1);
+  expect(fx.readRows - before).toBeLessThan(50);
+
+  const pending = queryWindowOverview(db, "UTC", null, "cost", "monthly", controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toThrow("Query cancelled");
+  await expect(queryWindowOverview(db, "UTC", null, "cost", "monthly", controller.signal)).rejects.toThrow("Query cancelled");
+  expect(statements).toBe(2);
+});
+
+test("agents with equal shares keep the order they first appear in, and an empty window is all zero", async () => {
+  const fx = mirrorFixture();
+  const now = Date.parse("2026-11-01T12:00:00Z");
+  setSystemTime(now);
+  const [base] = history(1);
+  const event = (client: string, occurredAtMs: number) =>
+    ({ ...base!, client, occurredAtMs, cost: "0", dedupKey: `${client}${occurredAtMs}` });
+  // Same slot, against alphabetical order; plus one row on each side of the window.
+  const events = [event("zed", now - 60_000), event("amp", now - 50_000), event("late", now + DAY), event("old", now - DAY - 1)];
+  await mergePeerEvents(fx.db, "direct-a", "a", events, () => {});
+  const overview = await queryWindowOverview(fx.db, "UTC", 1, "cost", "hourly");
+  expect(overview.byClient.map((c) => c.key)).toEqual(["zed", "amp"]);
+  expect(overview.sessions).toBe(2);
+
+  setSystemTime(now + 40 * DAY);
+  expect(await queryWindowOverview(fx.db, "UTC", 1, "cost", "hourly")).toEqual({
+    totals: {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0,
+      messages: 0, cost: 0, hitRate: 0, costCoverage: 0,
+    },
+    sessions: 0, series: [], byClient: [], cacheSavings: null,
+  });
 });

@@ -320,26 +320,6 @@ export interface CacheSavings {
   unpricedShare: number;
 }
 
-/** Cache savings as the machines priced them, message by message. Null when no
- * machine has reported any, which is not the same as having saved nothing. */
-export async function queryCacheSavings(
-  db: SQLiteDatabase,
-  fromMs: number,
-  toMs: number,
-): Promise<CacheSavings | null> {
-  const row = await db.getFirstAsync<{ reported: number; usd: number; cached: number; unpriced: number }>(
-    `select count(cache_savings) as reported,
-            total(case when cache_savings <> ? then cast(cache_savings as real) end) as usd,
-            total(cache_read_tokens + cache_write_tokens) as cached,
-            total(case when cache_savings is null or cache_savings = ?
-                       then cache_read_tokens + cache_write_tokens end) as unpriced
-       from usage_events where occurred_at_ms >= ? and occurred_at_ms < ?`,
-    [UNPRICED_SAVINGS, UNPRICED_SAVINGS, fromMs, toMs],
-  );
-  if (!row || row.reported === 0) return null;
-  return { usd: row.usd, unpricedShare: row.cached === 0 ? 0 : row.unpriced / row.cached };
-}
-
 export function buildSeries(
   events: EventRow[],
   timeZone: string,
@@ -636,6 +616,59 @@ export interface WindowOverview {
   cacheSavings: CacheSavings | null;
 }
 
+/** One client's usage in one 15-minute UTC slot. */
+interface OverviewCell {
+  slot: number;
+  client: string;
+  /** Sessions first seen in this cell, so summing cells counts each session once. */
+  sessions: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  messages: number;
+  cost: number;
+  events: number;
+  costed: number;
+  savingsReported: number;
+  savingsUsd: number;
+  /** Cached tokens with no API rate, or from a machine that reports none. */
+  unpricedCached: number;
+}
+
+/**
+ * The window grouped by slot and client. One statement, so totals, sessions
+ * and savings always describe the same data even while a pull commits pages.
+ * Rows come in order of each cell's first event.
+ */
+const OVERVIEW_SQL = (where: string) => `
+  with by_session as materialized (
+    select occurred_at_ms / ${SLOT_MS} as slot, client, environment_id, session_id,
+           min(occurred_at_ms) as first_ms,
+           sum(input_tokens) as input, sum(output_tokens) as output,
+           sum(cache_read_tokens) as cache_read, sum(cache_write_tokens) as cache_write,
+           sum(reasoning_tokens) as reasoning, sum(message_count) as messages,
+           sum(cast(cost as real)) as cost, count(*) as events, sum(cost_is_complete) as costed,
+           count(cache_savings) as savings_reported,
+           total(case when cache_savings <> '${UNPRICED_SAVINGS}' then cast(cache_savings as real) end) as savings_usd,
+           sum(case when cache_savings is null or cache_savings = '${UNPRICED_SAVINGS}'
+                    then cache_read_tokens + cache_write_tokens else 0 end) as unpriced_cached
+      from usage_events where ${where} group by 1, 2, 3, 4
+  ), started as (
+    select slot, client, count(*) as sessions
+      from (select client, min(slot) as slot from by_session group by environment_id, client, session_id)
+     group by 1, 2
+  )
+  select slot, client, coalesce(max(started.sessions), 0) as sessions,
+         sum(input) as input, sum(output) as output, sum(cache_read) as cacheRead,
+         sum(cache_write) as cacheWrite, sum(reasoning) as reasoning, sum(messages) as messages,
+         sum(cost) as cost, sum(events) as events, sum(costed) as costed,
+         sum(savings_reported) as savingsReported, sum(savings_usd) as savingsUsd,
+         sum(unpriced_cached) as unpricedCached
+    from by_session left join started using (slot, client)
+   group by 1, 2 order by slot, min(first_ms), client`;
+
 /** Everything the restructured dashboard headline/strip/table needs, per window. */
 export async function queryWindowOverview(
   db: SQLiteDatabase,
@@ -645,41 +678,82 @@ export async function queryWindowOverview(
   granularity: Granularity = "daily",
   signal?: AbortSignal,
 ): Promise<WindowOverview> {
+  if (signal?.aborted) throw new Error("Query cancelled");
   const now = Date.now();
+  const cells = await db.getAllAsync<OverviewCell>(
+    OVERVIEW_SQL("occurred_at_ms >= ? and occurred_at_ms < ?"),
+    [usageWindowStart(days, now), now + DAY_MS],
+  );
+  // Hundreds of cells, not every event, so the rest runs without yielding: on
+  // Android each yield waits for a display frame.
   if (signal?.aborted) throw new Error("Query cancelled");
-  const events = await loadEvents(db, usageWindowStart(days, now), now + DAY_MS, null);
-  if (signal?.aborted) throw new Error("Query cancelled");
-  const totals = await runCooperatively(summarizeEventsWork(events), signal);
-  const sessionKeys = new Set<string>();
-  const series = await runCooperatively(buildSeriesWork(events, timeZone, granularity, "none"), signal);
-
-  const byClientMap = new Map<string, { tokens: number; cost: number; sessions: Set<string> }>();
-  const yieldIfNeeded = createYieldBudget(signal);
-  for (let i = 0; i < events.length; i++) {
-    if (i % 256 === 0) {
-      const pause = yieldIfNeeded();
-      if (pause) await pause;
+  const total = {
+    sessions: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0,
+    cost: 0, events: 0, costed: 0, savingsReported: 0, savingsUsd: 0, unpricedCached: 0,
+  };
+  const buckets = new Map<string, SeriesBucket>();
+  const clients = new Map<string, ClientShare>();
+  let slot = -1;
+  let bucket: SeriesBucket | undefined;
+  for (const cell of cells) {
+    for (const field in total) total[field as keyof typeof total] += cell[field as keyof typeof total];
+    if (bucket === undefined || cell.slot !== slot) {
+      slot = cell.slot;
+      const key = bucketKey(slot * SLOT_MS, timeZone, granularity);
+      bucket = buckets.get(key);
+      if (bucket === undefined) {
+        bucket = {
+          key,
+          label: bucketLabel(key, granularity),
+          tokens: 0,
+          cost: 0,
+          stacks: { All: 0 },
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        };
+        buckets.set(key, bucket);
+      }
     }
-    if (signal?.aborted) throw new Error("Query cancelled");
-    const e = events[i]!;
-    sessionKeys.add(sessionKey(e));
-    const entry = byClientMap.get(e.client) ?? {
-      tokens: 0,
-      cost: 0,
-      sessions: new Set<string>(),
-    };
-    entry.tokens += eventTokens(e);
-    entry.cost += e.cost;
-    entry.sessions.add(sessionKey(e));
-    byClientMap.set(e.client, entry);
+    const tokens = cell.input + cell.output + cell.cacheRead + cell.cacheWrite + cell.reasoning;
+    bucket.tokens += tokens;
+    bucket.cost += cell.cost;
+    bucket.stacks["All"]! += tokens;
+    bucket.inputTokens += cell.input;
+    bucket.cacheReadTokens += cell.cacheRead;
+    bucket.cacheWriteTokens += cell.cacheWrite;
+    let client = clients.get(cell.client);
+    if (client === undefined) {
+      client = { key: cell.client, tokens: 0, cost: 0, sessions: 0 };
+      clients.set(cell.client, client);
+    }
+    client.tokens += tokens;
+    client.cost += cell.cost;
+    client.sessions += cell.sessions;
   }
-  const byClient: ClientShare[] = [...byClientMap.entries()]
-    .map(([key, value]) => ({ key, tokens: value.tokens, cost: value.cost, sessions: value.sessions.size }))
-    .sort((a, b) => (metric === "cost" ? b.cost - a.cost : b.tokens - a.tokens));
-
-  const cacheSavings = await queryCacheSavings(db, usageWindowStart(days, now), now + DAY_MS);
-
-  return { totals, sessions: sessionKeys.size, series, byClient, cacheSavings };
+  const cached = total.cacheRead + total.cacheWrite;
+  const cacheable = cached + total.input;
+  return {
+    totals: {
+      inputTokens: total.input,
+      outputTokens: total.output,
+      cacheReadTokens: total.cacheRead,
+      cacheWriteTokens: total.cacheWrite,
+      reasoningTokens: total.reasoning,
+      messages: total.messages,
+      cost: total.cost,
+      hitRate: cacheable === 0 ? 0 : total.cacheRead / cacheable,
+      costCoverage: total.events === 0 ? 0 : total.costed / total.events,
+    },
+    sessions: total.sessions,
+    series: [...buckets.values()].sort((a, b) => (a.key < b.key ? -1 : 1)),
+    byClient: [...clients.values()].sort((a, b) => (metric === "cost" ? b.cost - a.cost : b.tokens - a.tokens)),
+    // Savings as the machines priced them, message by message.
+    cacheSavings:
+      total.savingsReported === 0
+        ? null
+        : { usd: total.savingsUsd, unpricedShare: cached === 0 ? 0 : total.unpricedCached / cached },
+  };
 }
 
 /** A metric whose newest reading trails its account's newest reading by more
