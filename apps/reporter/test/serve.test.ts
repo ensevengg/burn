@@ -730,6 +730,21 @@ test("/live/digests lists one digest per UTC day and only a changed day's digest
   expect(second.days.map(([day]) => day)).toEqual([100, 101, 103, 104]);
   expect(second.snapshotId).not.toBe(first.snapshotId);
 
+  // A phone composes the first page of a day's window itself, on the snapshot
+  // its digests describe: still the old day 101 after the rescan. Phones in
+  // use depend on this format, spelled out here on purpose.
+  const window = async (cursor: string) => {
+    const response = await fetch(new Request(`http://machine/live/events?since=${101 * DAY}&limit=2&cursor=${encodeURIComponent(cursor)}`));
+    return { status: response.status, body: (await response.json()) as { snapshotId: string; nextCursor: string; events: { dedupKey: string; cost: string }[] } };
+  };
+  const ascending = await window(`${first.snapshotId}:${101 * DAY}:0`);
+  expect(ascending.body.snapshotId).toBe(first.snapshotId);
+  expect(ascending.body.events.map((e) => [e.dedupKey, Number(e.cost)])).toEqual([["c", 0.1], ["d", 0.1]]);
+  const newest = await window(`${second.snapshotId}:${101 * DAY}:0:desc`);
+  expect(newest.body.events.map((e) => e.dedupKey)).toEqual(["e", "d"]);
+  expect(newest.body.nextCursor).toBe(`${second.snapshotId}:${101 * DAY}:2:desc`);
+  expect((await window(`gone-1:${101 * DAY}:0`)).status).toBe(410);
+
   expect(() => parseLiveDigestsPage({ ...second, days: [[5, "x"], [5, "y"]] })).toThrow("ascend");
   expect(() => parseLiveDigestsPage({ ...second, days: [[5]] })).toThrow("expected [day, digest]");
 });
