@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { MachineEventInput, MachineQuotaInput } from "@burn/sync-api";
 import type { BurnConfig } from "./config";
-import { parseEventsJsonl, exportRowsToMachineInputs } from "./events";
+import { EventRows, type ExporterOutput } from "./event-rows";
 import {
   exporterVersion,
   exporterCapabilities,
@@ -49,7 +49,7 @@ export function snapshotDayDigests(snapshot: MachineSnapshot): [number, string][
 
 interface SnapshotDeps {
   now?: () => number;
-  scan?: (sinceMs: number) => Promise<string>;
+  scan?: (sinceMs: number) => Promise<ExporterOutput>;
   check?: () => Promise<string | null>;
   ttlMs?: number;
   fingerprint?: () => Promise<string | null>;
@@ -82,6 +82,7 @@ export class MachineSnapshots {
     string,
     { snapshot: MachineSnapshot; touchedAt: number }
   >();
+  private readonly rows = new EventRows();
   private readonly now: () => number;
   constructor(
     private readonly pin: string,
@@ -201,18 +202,8 @@ export class MachineSnapshots {
       return this.latest;
     }
     const startedAtMs = this.now();
-    const rows = parseEventsJsonl(
-      await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, 90_000)))(0),
-    );
-    const events = exportRowsToMachineInputs(rows, this.pin, local?.isLocal).sort(
-      (a, b) =>
-        a.occurredAtMs - b.occurredAtMs ||
-        a.client.localeCompare(b.client) ||
-        a.dedupKey.localeCompare(b.dedupKey),
-    );
-    const contentHash = createHash("sha256")
-      .update(JSON.stringify(events))
-      .digest("hex");
+    const output = await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, 90_000)))(0);
+    const { events, contentHash } = await this.rows.read(output, this.pin, local?.isLocal, local?.signature);
     const generatedAt = new Date(this.now()).toISOString();
     const snapshot = {
       id: `${startedAtMs.toString(36)}-${contentHash.slice(0, 16)}`,

@@ -11,7 +11,7 @@
 import { platform } from "node:os";
 import { dirname, join } from "node:path";
 import { configDir } from "./config.js";
-import { spawnRunner, TokscaleError, type Runner } from "./tokscale.js";
+import { spawnRunner, spawnRunnerChunks, TokscaleError, type Runner } from "./tokscale.js";
 
 export class ExporterError extends Error {
   constructor(message: string) {
@@ -138,13 +138,12 @@ export async function exporterFingerprint(): Promise<string | null> {
   }
 }
 
-/** Full scan through the exporter; returns its raw JSONL stdout. */
-export async function fetchEventsJsonl(sinceMs: number, timeoutMs = 300_000): Promise<string> {
+/** Full scan through the exporter; returns its raw JSONL stdout as byte chunks. */
+export async function fetchEventsJsonl(sinceMs: number, timeoutMs = 300_000): Promise<Buffer[]> {
   const runner = await resolveExporter();
   const args = sinceMs > 0 ? ["--since-ms", String(sinceMs)] : [];
   try {
-    const { stdout } = await spawnRunner(runner, args, timeoutMs);
-    return stdout;
+    return (await spawnRunnerChunks(runner, args, timeoutMs)).chunks;
   } catch (err) {
     if (err instanceof TokscaleError) throw new ExporterError(err.message);
     throw err;
