@@ -1,39 +1,16 @@
 /**
  * Read layer: pure db → view-model functions. All screens render from these;
- * TanStack Query just wraps them. Aggregation happens in JS because buckets
- * are computed in the reporting timezone (D8). Shared window reads and
- * cooperative reducers keep large histories from monopolizing the UI thread.
+ * TanStack Query just wraps them. SQLite groups events off the UI thread, by
+ * 15-minute UTC slot where time matters; JS turns those slots into calendar
+ * buckets in the reporting timezone (D8).
  */
 import { NO_QUOTA_ACCOUNT, UNPRICED_SAVINGS } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
 import { bucketKey, bucketLabel, type Granularity } from "../lib/format";
-import { createYieldBudget, runCooperatively, runImmediately } from "../lib/cooperative";
 import { withWriteLock } from "../lib/writelock";
 import { usageWindowStart, type UsageWindowDays } from "../lib/usage-range";
 
 export const DAY_MS = 86_400_000;
-
-export interface EventRow {
-  eventId: string;
-  environmentId: string;
-  client: string;
-  providerId: string;
-  modelId: string;
-  sessionId: string;
-  sessionTitle: string | null;
-  workspaceLabel: string | null;
-  occurredAtMs: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  reasoningTokens: number;
-  messageCount: number;
-  durationMs: number | null;
-  cost: number;
-  costSource: string;
-  costIsComplete: boolean;
-}
 
 export interface EnvironmentRow {
   id: string;
@@ -94,222 +71,11 @@ export interface SeriesBucket {
   cacheWriteTokens: number;
 }
 
-export function sessionKey(e: Pick<EventRow, "environmentId" | "client" | "sessionId">): string {
-  return JSON.stringify([e.environmentId, e.client, e.sessionId]);
-}
-
-const eventCache = new WeakMap<SQLiteDatabase, Map<string, Promise<EventRow[]>>>();
-export function invalidateEventCache(db: SQLiteDatabase): void {
-  eventCache.delete(db);
-}
-
-function loadEvents(
-  db: SQLiteDatabase,
-  fromMs: number,
-  toMs: number,
-  environmentId: string | null,
-): Promise<EventRow[]> {
-  let cache = eventCache.get(db);
-  if (!cache) {
-    cache = new Map();
-    eventCache.set(db, cache);
-  }
-  // Queries in one minute share a window; rolling ranges revalidate each minute.
-  const key = JSON.stringify([Math.floor(fromMs / 60_000), Math.floor(toMs / 60_000), environmentId]);
-  let pending = cache.get(key);
-  if (!pending) {
-    if (cache.size >= 4) cache.delete(cache.keys().next().value!);
-    pending = loadEventsUncached(db, fromMs, toMs, environmentId);
-    cache.set(key, pending);
-    const current = cache;
-    void pending.catch(() => {
-      if (current.get(key) === pending) current.delete(key);
-    });
-  }
-  return pending;
-}
-
-async function loadEventsUncached(
-  db: SQLiteDatabase,
-  fromMs: number,
-  toMs: number,
-  environmentId: string | null,
-  sessionLimit?: number,
-): Promise<EventRow[]> {
-  const rows = await db.getAllAsync<Record<string, unknown>>(
-    `${
-      sessionLimit === undefined
-        ? ""
-        : `with recent_sessions as (
-       select environment_id, client, session_id from usage_events
-       where occurred_at_ms >= ? and occurred_at_ms < ? ${environmentId !== null ? "and environment_id = ?" : ""}
-       group by environment_id, client, session_id
-       order by max(occurred_at_ms) desc, environment_id, client, session_id limit ?
-     )`
-    }
-     select event_id, environment_id, client, provider_id, model_id, session_id, session_title,
-            workspace_label, occurred_at_ms, input_tokens, output_tokens, cache_read_tokens,
-            cache_write_tokens, reasoning_tokens, message_count, duration_ms, cost, cost_source,
-            cost_is_complete
-       from usage_events
-      where occurred_at_ms >= ? and occurred_at_ms < ? ${environmentId !== null ? "and environment_id = ?" : ""}
-      ${sessionLimit === undefined ? "" : "and (environment_id, client, session_id) in (select environment_id, client, session_id from recent_sessions)"}
-      order by occurred_at_ms asc`,
-    [
-      ...(sessionLimit === undefined
-        ? []
-        : [...(environmentId !== null ? [fromMs, toMs, environmentId] : [fromMs, toMs]), sessionLimit]),
-      ...(environmentId !== null ? [fromMs, toMs, environmentId] : [fromMs, toMs]),
-    ],
-  );
-  const events: EventRow[] = [];
-  const yieldIfNeeded = createYieldBudget();
-  for (let i = 0; i < rows.length; i += 256) {
-    const pause = yieldIfNeeded();
-    if (pause) await pause;
-    events.push(
-      ...rows.slice(i, i + 256).map((r) => ({
-        eventId: String(r["event_id"]),
-        environmentId: String(r["environment_id"]),
-        client: String(r["client"]),
-        providerId: String(r["provider_id"]),
-        modelId: String(r["model_id"]),
-        sessionId: String(r["session_id"]),
-        sessionTitle: (r["session_title"] as string | null) ?? null,
-        workspaceLabel: (r["workspace_label"] as string | null) ?? null,
-        occurredAtMs: Number(r["occurred_at_ms"]),
-        inputTokens: Number(r["input_tokens"] ?? 0),
-        outputTokens: Number(r["output_tokens"] ?? 0),
-        cacheReadTokens: Number(r["cache_read_tokens"] ?? 0),
-        cacheWriteTokens: Number(r["cache_write_tokens"] ?? 0),
-        reasoningTokens: Number(r["reasoning_tokens"] ?? 0),
-        messageCount: Number(r["message_count"] ?? 1),
-        durationMs: r["duration_ms"] === null ? null : Number(r["duration_ms"]),
-        cost: Number(r["cost"] ?? 0),
-        costSource: String(r["cost_source"] ?? "unknown"),
-        costIsComplete: Number(r["cost_is_complete"] ?? 0) === 1,
-      })),
-    );
-  }
-  return events;
-}
-
-function* summarizeEventsWork(events: EventRow[]): Generator<void, Totals> {
-  let processed = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheWriteTokens = 0;
-  let reasoningTokens = 0;
-  let messages = 0;
-  let cost = 0;
-  let costed = 0;
-  for (const e of events) {
-    if (++processed % 256 === 0) yield;
-    inputTokens += e.inputTokens;
-    outputTokens += e.outputTokens;
-    cacheReadTokens += e.cacheReadTokens;
-    cacheWriteTokens += e.cacheWriteTokens;
-    reasoningTokens += e.reasoningTokens;
-    messages += e.messageCount;
-    cost += e.cost;
-    if (e.costIsComplete) costed += 1;
-  }
-  const cacheTotal = cacheReadTokens + inputTokens + cacheWriteTokens;
-  return {
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    reasoningTokens,
-    messages,
-    cost,
-    hitRate: cacheTotal === 0 ? 0 : cacheReadTokens / cacheTotal,
-    costCoverage: events.length === 0 ? 0 : costed / events.length,
-  };
-}
-
-export function groupKeyFor(event: EventRow, groupBy: "model" | "client" | "none"): string {
-  if (groupBy === "model") return event.modelId;
-  if (groupBy === "client") return event.client;
-  return "All";
-}
-
 /** Total tokens across the five buckets — the single source of that sum. */
 export function eventTokens(
-  e: Pick<
-    EventRow,
-    "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens"
-  >,
+  e: Pick<Totals, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "reasoningTokens">,
 ): number {
   return e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens + e.reasoningTokens;
-}
-
-export interface DayAgg {
-  tokens: number;
-  cost: number;
-  inputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-}
-
-/**
- * The one day-bucketing implementation (it used to be written four times). Buckets
- * events by calendar key in the reporting timezone at the given granularity.
- * Pure — tests feed it synthetic rows directly.
- */
-export function bucketEvents(
-  events: EventRow[],
-  timeZone: string,
-  granularity: Granularity,
-): Map<string, DayAgg> {
-  return runImmediately(bucketEventsWork(events, timeZone, granularity));
-}
-
-function* bucketEventsWork(
-  events: EventRow[],
-  timeZone: string,
-  granularity: Granularity,
-): Generator<void, Map<string, DayAgg>> {
-  let processed = 0;
-  const byKey = new Map<string, DayAgg>();
-  for (const e of events) {
-    if (++processed % 256 === 0) yield;
-    const key = bucketKey(e.occurredAtMs, timeZone, granularity);
-    const agg = byKey.get(key) ?? {
-      tokens: 0,
-      cost: 0,
-      inputTokens: 0,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-    };
-    agg.tokens += eventTokens(e);
-    agg.cost += e.cost;
-    agg.inputTokens += e.inputTokens;
-    agg.cacheReadTokens += e.cacheReadTokens;
-    agg.cacheWriteTokens += e.cacheWriteTokens;
-    byKey.set(key, agg);
-  }
-  return byKey;
-}
-
-/**
- * Fixed Y ceiling: the largest bucket total across ALL history (user direction:
- * the Y axis stays pinned to the historical peak so every window compares
- * against the same ceiling — only X moves).
- */
-export function computeGranularityMax(
-  events: EventRow[],
-  timeZone: string,
-  granularity: Granularity,
-  metric: "cost" | "tokens" = "tokens",
-): number {
-  let max = 0;
-  for (const agg of bucketEvents(events, timeZone, granularity).values()) {
-    const value = metric === "cost" ? agg.cost : agg.tokens;
-    if (value > max) max = value;
-  }
-  return max;
 }
 
 export interface CacheSavings {
@@ -318,53 +84,6 @@ export interface CacheSavings {
   /** Share of cached tokens with no API rate (local, free or unknown models,
    * or a machine whose reporter does not send savings yet). */
   unpricedShare: number;
-}
-
-export function buildSeries(
-  events: EventRow[],
-  timeZone: string,
-  granularity: Granularity,
-  groupBy: "model" | "client" | "none",
-): SeriesBucket[] {
-  return runImmediately(buildSeriesWork(events, timeZone, granularity, groupBy));
-}
-
-function* buildSeriesWork(
-  events: EventRow[],
-  timeZone: string,
-  granularity: Granularity,
-  groupBy: "model" | "client" | "none",
-): Generator<void, SeriesBucket[]> {
-  let processed = 0;
-  const byKey = new Map<string, SeriesBucket>();
-  for (const e of events) {
-    if (++processed % 256 === 0) yield;
-    const key = bucketKey(e.occurredAtMs, timeZone, granularity);
-    let bucket = byKey.get(key);
-    if (bucket === undefined) {
-      bucket = {
-        key,
-        label: bucketLabel(key, granularity),
-        tokens: 0,
-        cost: 0,
-        stacks: {},
-        inputTokens: 0,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-      };
-      byKey.set(key, bucket);
-    }
-    const tokens =
-      e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens + e.reasoningTokens;
-    bucket.tokens += tokens;
-    bucket.cost += e.cost;
-    bucket.inputTokens += e.inputTokens;
-    bucket.cacheReadTokens += e.cacheReadTokens;
-    bucket.cacheWriteTokens += e.cacheWriteTokens;
-    const group = groupKeyFor(e, groupBy);
-    bucket.stacks[group] = (bucket.stacks[group] ?? 0) + tokens;
-  }
-  return [...byKey.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
 }
 
 /** Width of the UTC slots SQL aggregates into before JS re-buckets them. Every
@@ -416,9 +135,6 @@ export function removeEnvironmentLocal(db: SQLiteDatabase, environmentId: string
       await db.runAsync("delete from machine_metrics where environment_id = ?", [environmentId]);
       await db.runAsync("delete from environments where id = ?", [environmentId]);
     });
-    // Post-commit eviction: a read racing the delete can cache pre-delete rows,
-    // so the cache must be cleared only after the writes are durable.
-    invalidateEventCache(db);
   });
 }
 

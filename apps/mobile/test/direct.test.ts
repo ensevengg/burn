@@ -1122,7 +1122,7 @@ test("health downloaded after reset cannot repopulate the mirror", async () => {
     fx.native.close();
   });
 
-test("unchanged reconciliation pages neither evict caches nor refetch event screens", async () => {
+test("unchanged reconciliation pages do not refetch event screens", async () => {
   const { subscribeMirrorChanges } = await import("../src/lib/sync-state");
   const fx = mirrorFixture();
   let clock = Date.parse("2026-10-01T00:00:00Z");
