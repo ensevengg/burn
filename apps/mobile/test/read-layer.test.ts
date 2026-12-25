@@ -2,11 +2,12 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import type { MachineEventInput } from "@burn/sync-api";
 import {
-  eventTokens, queryClients, queryGranularityMax, queryModels, queryWindowOverview, queryWorkspaces,
+  eventTokens, queryClients, queryGranularityMax, queryModels, querySessions, queryWindowOverview,
+  queryWorkspaces,
 } from "../src/data/repository";
 import { mergePeerEvents } from "../src/lib/mirror-writes";
 import {
-  bucketTotals, eventsBetween, firstDifference, referenceOverview, sessionOf, type ReferenceEvent,
+  bucketTotals, eventsBetween, firstDifference, referenceOverview, referenceSessions, sessionOf, type ReferenceEvent,
 } from "./event-reference";
 import { mirrorFixture } from "./mirror-fixture";
 
@@ -185,4 +186,55 @@ test("agents with equal shares keep the order they first appear in, and an empty
     },
     sessions: 0, series: [], byClient: [], cacheSavings: null,
   });
+});
+
+test("recent sessions equal grouping the whole window, at every cut-off and scan depth", async () => {
+  const fx = mirrorFixture();
+  const now = Date.parse("2026-11-01T12:00:00Z");
+  setSystemTime(now);
+  let seed = 11;
+  const rand = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const [base] = history(1);
+  // Coarse timestamps, so sessions tie at the cut-off and titles and models
+  // change within one instant.
+  const quiet = Array.from({ length: 3000 }, (_, i) => ({
+    ...base!, client: ["codex", "claude", 'q"uote'][rand(3)]!, sessionId: `s${rand(150)}`,
+    sessionTitle: [null, "", "First, title", "Zweite — ü"][rand(4)]!, modelId: `model-${rand(6)}`,
+    occurredAtMs: now - 3_600_000 - rand(4000) * 60_000 * 15, cost: (rand(4000) / 10_000).toFixed(6), dedupKey: `q${i}`,
+  }));
+  const check = async (environments: (string | null)[]) => {
+    for (const environmentId of environments)
+      for (const days of [1, null]) {
+        const events = eventsBetween(fx.native, days === null ? 0 : now - days * DAY, now + DAY)
+          .filter((e) => environmentId === null || e.environmentId === environmentId);
+        for (const limit of [0, 1, 7, 60, 1000]) {
+          const actual = await querySessions(fx.db, days, environmentId, limit);
+          const difference = firstDifference(actual, referenceSessions(events, limit));
+          expect(`${environmentId} ${days} ${limit} ${difference}`).toBe(`${environmentId} ${days} ${limit} null`);
+        }
+      }
+  };
+  await mergePeerEvents(fx.db, "direct-b", "b", quiet, () => {});
+  await mergePeerEvents(fx.db, "direct-a", "a", quiet, () => {});
+  await check([null, "direct-a", "nowhere"]);
+  const busy = (from: number, to: number) => fx.native.query(
+    `insert into usage_events (event_id, environment_id, client, provider_id, model_id, session_id, occurred_at_ms, input_tokens, cost)
+     with recursive n(i) as (select ? union all select i + 1 from n where i + 1 < ?)
+     select 'busy' || i, 'direct-a', 'codex', 'openai', 'm' || (i % 3), 'busy', ? - (i * 7919) % 3000000, i, '0.000100' from n`,
+  ).run(from, to, now);
+  // One newest session hides the others behind more events than the first
+  // walk reads, then more than the second.
+  busy(0, 5_000);
+  await check([null]);
+  busy(5_000, 33_000);
+  await check([null, "direct-b"]);
+
+  // Sixty sessions come back as a few hundred grouped rows.
+  const before = fx.readRows;
+  await querySessions(fx.db, null, null);
+  expect(fx.readRows - before).toBeLessThan(700);
+  const controller = new AbortController();
+  const pending = querySessions(fx.db, null, null, 60, controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toThrow("Query cancelled");
 });

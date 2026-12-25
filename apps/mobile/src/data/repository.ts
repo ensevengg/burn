@@ -534,6 +534,52 @@ export interface SessionRow {
   messages: number;
 }
 
+interface SessionPick {
+  environmentId: string;
+  client: string;
+  sessionId: string;
+  lastMs: number;
+  /** Events this read covered, the same on every row. */
+  scanned: number;
+}
+
+/** Newest events to look at first for the most recent sessions. */
+const SESSION_SCAN_START = 4_000;
+
+/**
+ * The `limit` most recently active sessions in the window, ties broken by
+ * machine, agent and session id. Walks the time index from the newest event
+ * and stops once those sessions are certain, instead of grouping the window.
+ */
+async function pickRecentSessions(
+  db: SQLiteDatabase,
+  fromMs: number,
+  toMs: number,
+  environmentId: string | null,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<SessionPick[]> {
+  // Few busy sessions can hide the rest behind many events: widen once, then
+  // read the whole window (SQLite's limit -1).
+  for (const take of [SESSION_SCAN_START, SESSION_SCAN_START * 8, -1]) {
+    const picks = await db.getAllAsync<SessionPick>(
+      `select environment_id as environmentId, client, session_id as sessionId,
+              max(occurred_at_ms) as lastMs, sum(count(*)) over () as scanned
+         from (select environment_id, client, session_id, occurred_at_ms from usage_events
+                where occurred_at_ms >= ? and occurred_at_ms < ? ${environmentId !== null ? "and +environment_id = ?" : ""}
+                order by occurred_at_ms desc limit ?)
+        group by 1, 2, 3 order by lastMs desc, 1, 2, 3 limit ?`,
+      [fromMs, toMs, ...(environmentId !== null ? [environmentId] : []), take, limit + 1],
+    );
+    if (signal?.aborted) throw new Error("Query cancelled");
+    // The walk may stop between events of the same instant, so the last kept
+    // session is only settled once a strictly older one has been seen.
+    const settled = picks.length > limit && picks[limit]!.lastMs < picks[limit - 1]!.lastMs;
+    if (settled || take === -1 || (picks[0]?.scanned ?? 0) < take) return picks.slice(0, limit);
+  }
+  return [];
+}
+
 export async function querySessions(
   db: SQLiteDatabase,
   days: UsageWindowDays,
@@ -542,48 +588,75 @@ export async function querySessions(
   signal?: AbortSignal,
 ): Promise<SessionRow[]> {
   if (signal?.aborted) throw new Error("Query cancelled");
-  const events = await loadEventsUncached(
-    db,
-    usageWindowStart(days),
-    Date.now() + DAY_MS,
-    environmentId,
-    Math.max(0, Math.floor(limit)),
+  const now = Date.now();
+  const fromMs = usageWindowStart(days, now);
+  const toMs = now + DAY_MS;
+  const wanted = Math.max(0, Math.floor(limit));
+  const picks = wanted === 0 ? [] : await pickRecentSessions(db, fromMs, toMs, environmentId, wanted, signal);
+  if (picks.length === 0) return [];
+  // One row per session and model, in order of first use. `at` sorts events by
+  // time, then by insertion: the earliest one names the session and its place.
+  // A page committed since the walk publishes a change, which re-runs this.
+  const at = "printf('%015d%015d', e.occurred_at_ms, e.rowid)";
+  const rows = await db.getAllAsync<{
+    environmentId: string;
+    client: string;
+    sessionId: string;
+    modelId: string;
+    lastMs: number;
+    tokens: number;
+    cost: number;
+    messages: number;
+    title: string | null;
+  }>(
+    `with picks as materialized (
+       select value ->> 0 as environment_id, value ->> 1 as client, value ->> 2 as session_id from json_each(?)
+     )
+     select picks.environment_id as environmentId, picks.client as client, picks.session_id as sessionId,
+            e.model_id as modelId, max(e.occurred_at_ms) as lastMs, sum(${TOKEN_SUM}) as tokens,
+            sum(cast(e.cost as real)) as cost, sum(e.message_count) as messages,
+            min(case when e.session_title is not null then ${at} || e.session_title end) as title
+       from picks cross join usage_events e
+         on e.environment_id = picks.environment_id and e.session_id = picks.session_id and e.client = picks.client
+      where +e.occurred_at_ms >= ? and +e.occurred_at_ms < ?
+      group by 1, 2, 3, 4 order by min(${at})`,
+    [JSON.stringify(picks.map((pick) => [pick.environmentId, pick.client, pick.sessionId])), fromMs, toMs],
   );
   if (signal?.aborted) throw new Error("Query cancelled");
-  const bySession = new Map<string, SessionRow>();
-  const yieldIfNeeded = createYieldBudget(signal);
-  for (let i = 0; i < events.length; i++) {
-    if (i % 256 === 0) {
-      const pause = yieldIfNeeded();
-      if (pause) await pause;
-    }
-    if (signal?.aborted) throw new Error("Query cancelled");
-    const e = events[i]!;
-    const key = sessionKey(e);
-    let row = bySession.get(key);
-    if (!row) {
-      row = {
-        key,
-        environmentId: e.environmentId,
-        sessionId: e.sessionId,
+  const sessions = new Map<string, { row: SessionRow; title: string | null }>();
+  for (const part of rows) {
+    const key = JSON.stringify([part.environmentId, part.client, part.sessionId]);
+    let session = sessions.get(key);
+    if (session === undefined) {
+      session = {
         title: null,
-        lastActivityMs: e.occurredAtMs,
-        client: e.client,
-        models: [],
-        tokens: 0,
-        cost: 0,
-        messages: 0,
+        row: {
+          key,
+          environmentId: part.environmentId,
+          sessionId: part.sessionId,
+          title: null,
+          lastActivityMs: part.lastMs,
+          client: part.client,
+          models: [],
+          tokens: 0,
+          cost: 0,
+          messages: 0,
+        },
       };
-      bySession.set(key, row);
+      sessions.set(key, session);
     }
-    row.title ??= e.sessionTitle;
-    row.lastActivityMs = e.occurredAtMs;
-    if (!row.models.includes(e.modelId)) row.models.push(e.modelId);
-    row.tokens += eventTokens(e);
-    row.cost += e.cost;
-    row.messages += e.messageCount;
+    const { row } = session;
+    if (part.title !== null && (session.title === null || part.title < session.title)) {
+      session.title = part.title;
+      row.title = part.title.slice(30);
+    }
+    row.lastActivityMs = Math.max(row.lastActivityMs, part.lastMs);
+    row.models.push(part.modelId);
+    row.tokens += part.tokens;
+    row.cost += part.cost;
+    row.messages += part.messages;
   }
-  return [...bySession.values()].sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  return [...sessions.values()].map(({ row }) => row).sort((a, b) => b.lastActivityMs - a.lastActivityMs);
 }
 
 export interface QuotaCard {
