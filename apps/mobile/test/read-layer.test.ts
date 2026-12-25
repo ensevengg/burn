@@ -5,7 +5,7 @@ import {
   bucketEvents, eventTokens, queryClients, queryGranularityMax, queryModels, queryWorkspaces,
   sessionKey, type EventRow,
 } from "../src/data/repository";
-import { mergePeerEvents } from "../src/lib/mirror-writes";
+import { mergePeerEvents, preparePeerEvents } from "../src/lib/mirror-writes";
 import { mirrorFixture } from "./mirror-fixture";
 
 /** Deterministic spread over two DST changes, with awkward identifiers. */
@@ -54,7 +54,7 @@ async function seeded() {
   const fx = mirrorFixture();
   const events = history(4000);
   for (const [environmentId, slug] of [["direct-a", "a"], ["direct-b", "b"]] as const)
-    await mergePeerEvents(fx.db, environmentId, slug, events, () => {});
+    await mergePeerEvents(fx.db, preparePeerEvents(environmentId, slug, events), () => {});
   const rows: EventRow[] = (fx.native.query("select * from usage_events").all() as Record<string, unknown>[]).map((r) => ({
     eventId: String(r["event_id"]), environmentId: String(r["environment_id"]), client: String(r["client"]),
     providerId: String(r["provider_id"]), modelId: String(r["model_id"]), sessionId: String(r["session_id"]),

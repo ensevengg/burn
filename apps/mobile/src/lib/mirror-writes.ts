@@ -39,27 +39,84 @@ const columns = [
   "parser_version",
 ];
 const contentColumns = columns.slice(1);
+
+/** Rows ready to write: ids hashed and values bound. */
+export interface PreparedEvents {
+  environmentId: string;
+  /** Insert batches in page order: 32 × 28 bindings stays below the classic
+   * 999-parameter SQLite limit. */
+  batches: { eventIds: string[]; bindings: ReturnType<typeof eventBindings> }[];
+}
+
+/** Hashing ids is most of a page's write cost on a phone, so callers do this
+ * before taking the write lock and other mirror writers only wait for SQL. */
+export function preparePeerEvents(
+  environmentId: string,
+  slug: string,
+  events: MachineEventInput[],
+): PreparedEvents {
+  const batches: PreparedEvents["batches"] = [];
+  for (let i = 0; i < events.length; i += 32) {
+    const rows = events.slice(i, i + 32).map((event) => ({
+      ...event,
+      eventId: liveEventId(slug, event.client, event.dedupKey),
+      environmentId,
+    }));
+    batches.push({ eventIds: rows.map((e) => e.eventId), bindings: rows.flatMap(eventBindings) });
+  }
+  return { environmentId, batches };
+}
+
 /** Caller owns transaction and write lock. Changed count excludes overlap
  * duplicates. Machine corrections replace existing content in place. During a
  * full reconciliation, `trackInserted` records rows whose event id is new. */
 export async function mergePeerEvents(
   db: SQLiteDatabase,
-  environmentId: string,
-  slug: string,
-  events: MachineEventInput[],
+  { environmentId, batches }: PreparedEvents,
   assertActive: () => void,
   trackInserted = false,
 ): Promise<number> {
-  return writeEvents(
-    db,
-    events.map((event) => ({
-      ...event,
-      eventId: liveEventId(slug, event.client, event.dedupKey),
-      environmentId,
-    })),
-    assertActive,
-    trackInserted ? environmentId : null,
-  );
+  let changed = 0;
+  // Which ids already exist is asked once per 500 rows, not once per insert
+  // batch: a reconciliation of unchanged history is mostly these lookups.
+  let known: Set<string> | null = null;
+  if (trackInserted) {
+    known = new Set();
+    const eventIds = batches.flatMap((batch) => batch.eventIds);
+    for (let i = 0; i < eventIds.length; i += 500) {
+      assertActive();
+      const ids = eventIds.slice(i, i + 500);
+      const rows = await db.getAllAsync<{ event_id: string }>(
+        `select event_id from usage_events where event_id in (${ids.map(() => "?").join(",")})`,
+        ids,
+      );
+      for (const row of rows) known.add(row.event_id);
+    }
+  }
+  for (const { eventIds, bindings } of batches) {
+    assertActive();
+    const conflict = `
+      on conflict(event_id) do update set ${contentColumns
+        .map((c) => `${c}=excluded.${c}`)
+        .join(",")}
+      where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
+    const result = await db.runAsync(
+      `insert into usage_events (${columns.join(",")})
+      values ${eventIds.map(() => `(${Array(columns.length).fill("?").join(",")})`).join(",")}${conflict}`,
+      bindings,
+    );
+    changed += result.changes;
+    const seen = known;
+    const inserted = seen === null ? [] : eventIds.filter((id) => !seen.has(id));
+    if (inserted.length > 0)
+      await db.runAsync(
+        `insert or ignore into reconcile_new_events (environment_id, event_id)
+         values ${inserted.map(() => "(?, ?)").join(",")}`,
+        inserted.flatMap((id) => [environmentId, id]),
+      );
+  }
+  assertActive();
+  return changed;
 }
 
 /** Caller owns transaction and write lock. The first page of a full
@@ -199,56 +256,6 @@ function eventBindings(e: UsageEvent) {
     e.modelAttributionConflicted ? 1 : 0,
     e.parserVersion,
   ];
-}
-
-async function writeEvents(
-  db: SQLiteDatabase,
-  events: UsageEvent[],
-  assertActive: () => void,
-  trackInsertedFor: string | null = null,
-): Promise<number> {
-  let changed = 0;
-  // Which ids already exist is asked once per 500 rows, not once per insert
-  // batch: a reconciliation of unchanged history is mostly these lookups.
-  let known: Set<string> | null = null;
-  if (trackInsertedFor !== null) {
-    known = new Set();
-    for (let i = 0; i < events.length; i += 500) {
-      assertActive();
-      const ids = events.slice(i, i + 500).map((e) => e.eventId);
-      const rows = await db.getAllAsync<{ event_id: string }>(
-        `select event_id from usage_events where event_id in (${ids.map(() => "?").join(",")})`,
-        ids,
-      );
-      for (const row of rows) known.add(row.event_id);
-    }
-  }
-  // 32 × 28 bindings stays below the classic 999-parameter SQLite limit.
-  for (let i = 0; i < events.length; i += 32) {
-    assertActive();
-    const chunk = events.slice(i, i + 32);
-    const conflict = `
-      on conflict(event_id) do update set ${contentColumns
-        .map((c) => `${c}=excluded.${c}`)
-        .join(",")}
-      where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
-    const result = await db.runAsync(
-      `insert into usage_events (${columns.join(",")})
-      values ${chunk.map(() => `(${Array(columns.length).fill("?").join(",")})`).join(",")}${conflict}`,
-      chunk.flatMap(eventBindings),
-    );
-    changed += result.changes;
-    const seen = known;
-    const inserted = seen === null ? [] : chunk.filter((e) => !seen.has(e.eventId));
-    if (inserted.length > 0)
-      await db.runAsync(
-        `insert or ignore into reconcile_new_events (environment_id, event_id)
-         values ${inserted.map(() => "(?, ?)").join(",")}`,
-        inserted.flatMap((e) => [trackInsertedFor, e.eventId]),
-      );
-  }
-  assertActive();
-  return changed;
 }
 
 /** Last success survives failed attempts; stale responses never replace newer

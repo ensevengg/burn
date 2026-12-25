@@ -5,6 +5,7 @@ import {
   mergeQuota,
   retireUnreportedQuotas,
   mergeMetrics,
+  preparePeerEvents,
   resetReconciledSessions,
   trackReconciledSessions,
 } from "./mirror-writes";
@@ -1022,14 +1023,13 @@ async function pullDirectUnlocked(
             if (page.nextCursor && seenCursors.has(page.nextCursor))
               throw new LiveError("Repeated event page cursor");
             let changed = 0;
+            const prepared = preparePeerEvents(machine.id, machine.slug, page.events);
             await withWriteLock(async () => {
               assertActive();
               await db.withTransactionAsync(async () => {
                 changed = await mergePeerEvents(
                   db,
-                  machine.id,
-                  machine.slug,
-                  page.events,
+                  prepared,
                   assertActive,
                   reconciliation,
                 );

@@ -642,6 +642,44 @@ test("an aborted direct pull cannot commit a downloaded page queued behind anoth
   ).toEqual({ n: 0 });
 });
 
+test("a downloaded page is hashed while another writer holds the lock, not after", async () => {
+  const { withWriteLock } = await import("../src/lib/writelock");
+  const fx = mirrorFixture();
+  let release!: () => void;
+  let lock: Promise<void> | undefined;
+  const api: LiveApi = {
+    ping: async () => ping(),
+    events: async () => {
+      lock = withWriteLock(() => new Promise<void>((resolve) => (release = resolve)));
+      return { sinceMs: 0, generatedAt: "2026-09-30T10:00:00Z", events: [ingestRow()] };
+    },
+    quotas: async () => ({ generatedAt: "2026-09-30T10:00:00Z", quotas: [] }),
+  };
+  await addDirectMachine(fx.db, "http://win", { apiFor: () => api });
+  // The id's hash reads its input character by character.
+  const identity = `win|${ingestRow().client}|${ingestRow().dedupKey}`;
+  const original = String.prototype.charCodeAt;
+  let hashed = false;
+  String.prototype.charCodeAt = function (index: number) {
+    if (String(this) === identity) hashed = true;
+    return original.call(this, index);
+  };
+  let hashedBeforeRelease: boolean;
+  let pending: Promise<unknown>;
+  try {
+    pending = pullDirectFromMachines(fx.db, { apiFor: () => api });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    hashedBeforeRelease = hashed;
+  } finally {
+    String.prototype.charCodeAt = original;
+    release();
+  }
+  await lock;
+  await pending;
+  expect(hashedBeforeRelease).toBe(true);
+  expect(await fx.db.getFirstAsync("select count(*) as n from usage_events")).toEqual({ n: 1 });
+});
+
 test("older direct quotas and later errors cannot evict the last successful quota", async () => {
   const fx = mirrorFixture();
   const q = {

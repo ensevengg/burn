@@ -5,7 +5,7 @@ import { generateDemoDataset } from "../src/data/demo-generator";
 import { queryCacheSavings } from "../src/data/repository";
 import { addDirectMachine, pullDirectFromMachines } from "../src/lib/direct";
 import { formatSignedCost, unpricedNote } from "../src/lib/format";
-import { mergePeerEvents } from "../src/lib/mirror-writes";
+import { mergePeerEvents, preparePeerEvents } from "../src/lib/mirror-writes";
 import { mirrorFixture } from "./mirror-fixture";
 
 const DAY = 86_400_000;
@@ -20,7 +20,7 @@ const row = (key: string, occurredAtMs: number, over: Partial<MachineEventInput>
 
 test("savings sum priced rows and report the unpriced share of cached tokens", async () => {
   const fx = mirrorFixture();
-  const merge = (...events: MachineEventInput[]) => mergePeerEvents(fx.db, "direct-a", "a", events, () => {});
+  const merge = (...events: MachineEventInput[]) => mergePeerEvents(fx.db, preparePeerEvents("direct-a", "a", events), () => {});
   const query = () => queryCacheSavings(fx.db, 0, 100);
   expect(await query()).toBeNull();
   // A machine that does not report savings is unknown, not $0.
