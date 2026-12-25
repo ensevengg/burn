@@ -205,3 +205,45 @@ test("only a phone's ping counts: other reporters, the self-check and pair do no
   server.stop(true);
   wake.mockRestore();
 });
+
+test("only a request that allows it gets the aged snapshot, marked, while the scan runs", async () => {
+  const { state, snapshots, stop, advance, hold } = await warmStore();
+  const config = configSchema.parse({ environmentSlug: "idle", environmentName: "idle", osKind: "wsl", tokscalePin: PIN });
+  const handler = createLiveFetch({ config, snapshots });
+  const ask = async (path: string, headers: Record<string, string> = {}) => {
+    const response = await handler(new Request(`http://m${path}`, { headers }));
+    return { status: response.status, aged: response.headers.get("x-burn-aged"), etag: response.headers.get("etag"), body: response.status === 200 ? ((await response.json()) as any) : null }; // untyped JSON
+  };
+  // A page encoded while fresh must not lose or keep a mark later.
+  const path = "/live/events?since=0&limit=10&aged=ok";
+  const fresh = await ask(path);
+  expect(fresh.aged).toBeNull();
+  // Out of the demand window (the timer's idle scan), then 200 s more.
+  await advance(DEMAND_WINDOW_MS + 1);
+  expect(state.scans).toBe(2);
+  await advance(200_000);
+  expect(state.scans).toBe(2);
+  const release = hold();
+  const aged = await ask(path);
+  expect(aged.aged).toBe("1");
+  expect(aged.body.events[0].dedupKey).toBe("k2");
+  expect(await ask(path, { "if-none-match": aged.etag! })).toMatchObject({ status: 304, aged: "1" });
+  const digests = await ask("/live/digests?aged=ok");
+  expect(digests.aged).toBe("1");
+  expect(digests.body.snapshotId).toBe(aged.body.snapshotId);
+  // Everyone else waits: older phones, and a forced read even if it says so.
+  const waiting = [ask("/live/events?since=0&limit=10"), ask("/live/digests"), ask(`${path}&force=1`)];
+  for (const request of waiting) expect(await settled(request)).toBe(false);
+  release();
+  const [events, , forced] = await Promise.all(waiting);
+  expect(events!.aged).toBeNull();
+  expect(events!.body.events[0].dedupKey).toBe("k3");
+  expect(forced!.body.events[0].dedupKey).toBe("k4");
+  expect((await ask(path)).aged).toBeNull();
+  // A failed scan is reported, never papered over with the aged snapshot.
+  await advance(DEMAND_WINDOW_MS + 1);
+  state.fail = true;
+  await advance(IDLE_REFRESH_MS);
+  expect((await ask(path)).status).toBe(500);
+  stop();
+});

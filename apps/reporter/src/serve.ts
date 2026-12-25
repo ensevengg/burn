@@ -7,6 +7,7 @@ import { MachineSnapshots, QuotaSnapshots, snapshotDayDigests, snapshotsFor } fr
  * snapshots, read-only. The phone owns incremental cursors and history
  * storage. The one write is the opt-in power-mode control (ADR 0004). */
 import {
+  AGED_HEADER,
   CONTROL_HEADER,
   CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
@@ -35,6 +36,8 @@ export interface LiveDeps {
   now?: () => number;
   exporterScan?: (sinceMs: number) => Promise<string>;
   exporterCheck?: () => Promise<string | null>;
+  /** Replaces the store the two above would build. */
+  snapshots?: MachineSnapshots;
   usage?: (pin: string) => Promise<unknown>;
   powerMode?: PowerModeController;
   /** Present on a listening server: answers /live/peers and is advertised. */
@@ -163,13 +166,14 @@ export function createLiveFetch(
   const shared = snapshotsFor(deps.config);
   const metrics = deps.metrics ?? new SystemMetricHistory(undefined, now);
   const snapshots =
-    deps.exporterScan || deps.exporterCheck || deps.now
+    deps.snapshots ??
+    (deps.exporterScan || deps.exporterCheck || deps.now
       ? new MachineSnapshots(deps.config.tokscalePin, {
           now,
           ...(deps.exporterScan ? { scan: deps.exporterScan } : {}),
           ...(deps.exporterCheck ? { check: deps.exporterCheck } : {}),
         })
-      : shared.events;
+      : shared.events);
   const quotas =
     deps.usage || deps.now
       ? new QuotaSnapshots(
@@ -295,9 +299,11 @@ export function createLiveFetch(
           if (orderParam !== null && orderParam !== "asc" && orderParam !== "desc")
             return jsonResponse({ error: "invalid page order" }, 400);
           const newestFirst = (cursorOrder ?? orderParam) === "desc";
+          const force = url.searchParams.get("force") === "1";
+          const aged = !parts && !force && url.searchParams.get("aged") === "ok" ? snapshots.aged() : null;
           const snapshot = parts
             ? snapshots.pageSnapshot(parts[0]!)
-            : await snapshots.get(url.searchParams.get("force") === "1");
+            : (aged ?? (await snapshots.get(force)));
           if (!snapshot)
             return jsonResponse(
               { error: "snapshot expired; restart the window" },
@@ -308,6 +314,7 @@ export function createLiveFetch(
             "x-generated-at": snapshot.generatedAt,
             "x-scan-started-at-ms": String(snapshot.startedAtMs),
             "x-burn-slug": deps.config.environmentSlug,
+            ...(aged ? { [AGED_HEADER]: "1" } : {}),
           };
           if (
             !cursor &&
@@ -399,13 +406,14 @@ export function createLiveFetch(
       }
       case "/live/digests": {
         try {
-          const snapshot = await snapshots.get();
+          const aged = new URL(req.url).searchParams.get("aged") === "ok" ? snapshots.aged() : null;
+          const snapshot = aged ?? (await snapshots.get());
           return respond(req, {
             snapshotId: snapshot.id,
             contentHash: snapshot.contentHash,
             generatedAt: snapshot.generatedAt,
             days: snapshotDayDigests(snapshot),
-          });
+          }, undefined, aged ? { [AGED_HEADER]: "1" } : {});
         } catch (err) {
           return jsonResponse(
             { error: errorText(err) },

@@ -76,8 +76,9 @@ export const IDLE_REFRESH_MS = 5 * 60_000;
  *
  * That cadence only runs while a phone has asked recently. After
  * DEMAND_WINDOW_MS without one, the timer lets a snapshot age to
- * IDLE_REFRESH_MS. A phone coming back never gets such an aged snapshot: its
- * ping starts a scan, and its event request waits for that scan. */
+ * IDLE_REFRESH_MS. A phone coming back starts a scan with its ping. Its event
+ * request waits for that scan, unless it asks for the aged snapshot meanwhile
+ * (`aged`) because it will ask again. */
 export class MachineSnapshots {
   private latest: MachineSnapshot | null = null;
   private pending: Promise<MachineSnapshot> | null = null;
@@ -182,6 +183,21 @@ export class MachineSnapshots {
       this.now() - this.refreshedAt < (this.deps.ttlMs ?? 30_000)
     );
   }
+  /** The snapshot that aged while nobody was asking, for as long as the scan
+   * replacing it runs. Null whenever `get` would not have to wait for that
+   * scan, and when the old snapshot must not be trusted (a failed scan, a
+   * clock set back behind it). */
+  aged(): MachineSnapshot | null {
+    this.wake();
+    if (!this.lapsed || this.failed || this.latest === null || this.now() < this.refreshedAt) return null;
+    return this.keep(this.latest);
+  }
+  /** A snapshot served long after it was last paged (an idle spell, a machine
+   * that slept) stays pageable, or its second page would answer 410. */
+  private keep(snapshot: MachineSnapshot): MachineSnapshot {
+    this.history.set(snapshot.id, { snapshot, touchedAt: this.now() });
+    return snapshot;
+  }
   get(force = false): Promise<MachineSnapshot> {
     // A forced read starts its own scan below; one more would only delay it.
     if (force) this.noteDemand();
@@ -191,7 +207,7 @@ export class MachineSnapshots {
     // or a clock set back behind the last refresh still waits for a scan.
     if (!force && this.warmers > 0 && this.latest && !this.failed && !this.lapsed && this.now() >= this.refreshedAt) {
       if (!this.pending && !this.fresh()) void this.refresh(false).catch(() => {});
-      return Promise.resolve(this.latest);
+      return Promise.resolve(this.keep(this.latest));
     }
     if (this.pending) {
       // A forced read must not settle for an unforced scan already running
