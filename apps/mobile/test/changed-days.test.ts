@@ -225,6 +225,101 @@ test("days rewritten since the last completed reconciliation are downloaded even
   expect(s.wrong()).toBe(0);
 });
 
+test("a row that moves to another day and back is followed both ways", async () => {
+  const s = await setup();
+  const moveTo = (at: number) => {
+    s.state.lines = s.state.lines.map((row) => (row["dedup_key"] === "d5-3" ? { ...row, timestamp: at } : row));
+  };
+  const at = () => (s.fx.native.query("select occurred_at_ms as at from usage_events where event_id=?").get(liveEventId("sim", base.client, "d5-3")) as { at: number }).at;
+  const home = s.state.lines.find((row) => row["dedup_key"] === "d5-3")!["timestamp"];
+  s.state.clock += DAY;
+  s.addToday(5);
+  moveTo(s.start + 15 * DAY + 5);
+  s.reprice(20, 2);
+  // Reaches the phone, but the snapshot expires before anything is proven.
+  await s.pull({ maxPages: 1 });
+  await s.rescan(4);
+  await s.pull();
+  expect(at()).toBe(s.start + 15 * DAY + 5);
+  moveTo(home);
+  s.state.clock += DAY;
+  await s.pull();
+  expect(at()).toBe(home);
+  expect(s.wrong()).toBe(0);
+});
+
+test("the epoch's first day is a day like any other", async () => {
+  const s = await setup();
+  for (const [key, timestamp] of [["e0", 1], ["e1", DAY - 1], ["e2", DAY]] as const)
+    s.state.lines.unshift({ ...base, dedup_key: key, timestamp, cost: 1 });
+  s.state.clock += DAY;
+  await s.pull();
+  await expectProven(s);
+  s.state.clock += DAY;
+  s.state.lines = s.state.lines.map((row) => (row["dedup_key"] === "e0" ? { ...row, cost: 3 } : row));
+  s.addToday(5);
+  s.requests.length = 0;
+  await s.pull();
+  expect(s.requests.map((url) => url.searchParams.get("since"))).toEqual([String(s.start + 32 * DAY), "0"]);
+  await expectProven(s);
+});
+
+test("a changed day that disappears between the digests and its page", async () => {
+  // Still on the snapshot the digests describe: the page has the rows.
+  let s = await setup();
+  const drop = (day: number) => {
+    s.state.lines = s.state.lines.filter((row) => row["timestamp"] < s.start + day * DAY || row["timestamp"] >= s.start + (day + 1) * DAY);
+  };
+  s.state.clock += DAY;
+  s.reprice(3, 2);
+  s.reprice(20, 2);
+  s.state.after = async (url) => {
+    if (url.pathname !== "/live/digests") return;
+    drop(3);
+    await s.rescan();
+  };
+  expect(await s.pull()).toMatchObject({ state: "live", hasMore: false });
+  s.state.after = async () => {};
+  expect(s.windows()).toEqual([20, 3]);
+  s.state.clock += DAY;
+  await s.pull();
+  await expectProven(s);
+
+  // Snapshot gone too, and with it every row since: the window comes back
+  // empty, which proves nothing, so the reconciliation stays due.
+  s = await setup();
+  s.state.clock += DAY;
+  s.reprice(3, 2);
+  s.reprice(29, 2);
+  const fullAt = s.kv(KEYS.fullAt);
+  await s.pull({ maxPages: 1 });
+  s.state.lines = s.state.lines.filter((row) => row["timestamp"] < s.start + 3 * DAY);
+  for (let i = 0; i < 4; i++) {
+    s.state.clock += 31_000;
+    s.state.lines[0] = { ...s.state.lines[0]!, cost: 5 + i };
+    s.state.after = async () => {};
+    await s.machineDigests();
+  }
+  await s.pull();
+  expect(s.kv(KEYS.fullAt)).toBe(fullAt);
+  await s.pull();
+  await expectProven(s);
+});
+
+test("a page cut by its size instead of its row limit continues the range", async () => {
+  const s = await setup();
+  s.state.clock += DAY;
+  // 40 rows of 300 KB: about 13 fit the reporter's 4 MB, inside and exactly at a range's end.
+  s.state.lines = s.state.lines.map((row) => (String(row["dedup_key"]).startsWith("d3-") ? { ...row, cost: 2, session_title: "x".repeat(300_000) } : row));
+  s.reprice(20, 2);
+  await s.pull({ maxPages: 2 });
+  await s.pull();
+  expect(s.windows()[0]).toBe(20);
+  expect(s.windows().slice(1).length).toBeGreaterThanOrEqual(4);
+  expect(new Set(s.windows().slice(1))).toEqual(new Set([3]));
+  await expectProven(s);
+});
+
 test("an explicit full refresh starts from zero in the middle of a plan", async () => {
   const s = await setup();
   s.state.clock += DAY;

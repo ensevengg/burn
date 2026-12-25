@@ -152,7 +152,8 @@ function digestsKey(envId: string, pending = false): string {
  * different content, so the last completed reconciliation no longer vouches
  * for them: should the machine go back to the content it held then (a pricing
  * hiccup, a provider override undone), its digests and hash would match again
- * while the mirror keeps the content in between. */
+ * while the mirror keeps the content in between. The day a moved row left is
+ * withdrawn by the `usage_events_left_day` trigger (db.ts). */
 async function forgetProof(db: SQLiteDatabase, envId: string, days: Iterable<number>): Promise<void> {
   await kvDelete(db, fullHashKey(envId));
   const raw = (
