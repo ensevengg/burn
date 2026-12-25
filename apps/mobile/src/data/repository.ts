@@ -374,6 +374,13 @@ function* buildSeriesWork(
 const SLOT_MS = 900_000;
 const TOKEN_SUM = "input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens";
 
+/** SQL for a window's two time bounds. All history reads the whole table: the
+ * unary plus keeps SQLite off the time index, which would look up each row. */
+function windowSql(days: UsageWindowDays): string {
+  const time = days === null ? "+occurred_at_ms" : "occurred_at_ms";
+  return `${time} >= ? and ${time} < ?`;
+}
+
 export async function queryGranularityMax(
   db: SQLiteDatabase,
   timeZone: string,
@@ -385,8 +392,8 @@ export async function queryGranularityMax(
   const slots = await db.getAllAsync<{ slot: number; value: number }>(
     `select occurred_at_ms / ${SLOT_MS} as slot,
             ${metric === "cost" ? "sum(cast(cost as real))" : `sum(${TOKEN_SUM})`} as value
-       from usage_events where occurred_at_ms >= 0 and occurred_at_ms < ? group by slot`,
-    [Date.now() + DAY_MS],
+       from usage_events where ${windowSql(null)} group by slot`,
+    [usageWindowStart(null), Date.now() + DAY_MS],
   );
   if (signal?.aborted) throw new Error("Query cancelled");
   const buckets = new Map<string, number>();
@@ -437,7 +444,7 @@ async function queryBreakdown(
   signal?: AbortSignal,
 ): Promise<BreakdownRow[]> {
   if (signal?.aborted) throw new Error("Query cancelled");
-  const where = `occurred_at_ms >= ? and occurred_at_ms < ?${environmentId !== null ? " and environment_id = ?" : ""}`;
+  const where = `${windowSql(days)}${environmentId !== null ? " and environment_id = ?" : ""}`;
   const bindings = [usageWindowStart(days), Date.now() + DAY_MS, ...(environmentId !== null ? [environmentId] : [])];
   const groups = await db.getAllAsync<Record<string, unknown>>(
     `select ${keySql} as key,
@@ -754,7 +761,7 @@ export async function queryWindowOverview(
   if (signal?.aborted) throw new Error("Query cancelled");
   const now = Date.now();
   const cells = await db.getAllAsync<OverviewCell>(
-    OVERVIEW_SQL("occurred_at_ms >= ? and occurred_at_ms < ?"),
+    OVERVIEW_SQL(windowSql(days)),
     [usageWindowStart(days, now), now + DAY_MS],
   );
   // Hundreds of cells, not every event, so the rest runs without yielding: on

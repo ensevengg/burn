@@ -238,3 +238,23 @@ test("recent sessions equal grouping the whole window, at every cut-off and scan
   controller.abort();
   await expect(pending).rejects.toThrow("Query cancelled");
 });
+
+test("all-history reads scan the table; bounded windows use the time index", async () => {
+  const { fx } = await seeded();
+  const plans: string[] = [];
+  const db = {
+    getAllAsync: async (sql: string, params: never[]) => {
+      plans.push(fx.native.query(`explain query plan ${sql}`).all(...params).map((step) => (step as { detail: string }).detail).join("; "));
+      return fx.db.getAllAsync(sql, params);
+    },
+  } as unknown as typeof fx.db;
+  await queryWindowOverview(db, "UTC", null, "cost", "monthly");
+  await queryModels(db, null, null);
+  await queryGranularityMax(db, "UTC", "daily", "cost");
+  expect(plans.length).toBeGreaterThan(0);
+  for (const plan of plans) expect(plan).not.toContain("usage_events_occurred_idx");
+  plans.length = 0;
+  await queryWindowOverview(db, "UTC", 30, "cost", "daily");
+  await queryModels(db, 30, null);
+  for (const plan of plans) expect(plan).toContain("usage_events_occurred_idx");
+});
