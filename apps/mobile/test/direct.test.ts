@@ -1766,14 +1766,10 @@ test("reconciling a page asks which rows exist a few times, not once per insert 
     quotas: async () => ({ generatedAt: "2026-09-30T10:00:00Z", quotas: [] }),
   };
   await addDirectMachine(fx.db, "http://win", { apiFor: () => api });
-  const lookups: number[] = [];
-  const getAll = fx.db.getAllAsync.bind(fx.db);
-  (fx.db as unknown as { getAllAsync: unknown }).getAllAsync = async (sql: string, params: unknown[] = []) => {
-    if (sql.includes("select event_id from usage_events where event_id in")) lookups.push(params.length);
-    return (getAll as (sql: string, params: unknown[]) => Promise<unknown[]>)(sql, params);
-  };
   expect((await pullDirectFromMachines(fx.db, { apiFor: () => api }))[0]!.pulledEvents).toBe(1000);
-  expect(lookups).toEqual([500, 500]);
+  const lookups = fx.writes.filter((write) => write.sql.includes("into reconcile_new_events"));
+  expect(lookups.length).toBeGreaterThan(0);
+  expect(lookups.length).toBeLessThanOrEqual(10);
   expect(await fx.db.getFirstAsync("select count(*) as n from usage_events")).toEqual({ n: 1000 });
 });
 

@@ -40,32 +40,74 @@ const columns = [
 ];
 const contentColumns = columns.slice(1);
 
-/** Rows ready to write: ids hashed and values bound. */
-export interface PreparedEvents {
-  environmentId: string;
-  /** Insert batches in page order: 32 × 28 bindings stays below the classic
-   * 999-parameter SQLite limit. */
-  batches: { eventIds: string[]; bindings: ReturnType<typeof eventBindings> }[];
+/** Rows per statement, and so between two cancellation checks. */
+const JSON_BATCH = 250;
+/** 32 × 28 bindings stays below the classic 999-parameter SQLite limit. */
+const COLUMN_BATCH = 32;
+
+type RowValues = ReturnType<typeof eventBindings>;
+
+interface PreparedBatch {
+  eventIds: string[];
+  /** The rows as one JSON array of arrays, or null when JSON could store
+   * something other than binding each value does. */
+  json: string | null;
+  rows: RowValues[];
 }
 
-/** Hashing ids is most of a page's write cost on a phone, so callers do this
- * before taking the write lock and other mirror writers only wait for SQL. */
+/** Rows ready to write: ids hashed and values serialized, in page order. */
+export interface PreparedEvents {
+  environmentId: string;
+  batches: PreparedBatch[];
+}
+
+/** U+0000 and lone surrogates, as JSON.stringify escapes them. SQLite decodes
+ * those escapes into bytes a bound string would not produce. (An escaped
+ * backslash can match too, which only costs speed.) */
+const UNSAFE_ESCAPE = /\\u(?:0000|d[89a-f])/;
+
+/** SQLite's own text-to-double conversion may miss the last bit, and an
+ * integer past 2^53 is stored as whatever type its digits suggest. */
+function exactInJson(event: MachineEventInput): boolean {
+  return (
+    (event.durationMs === null || Number.isSafeInteger(event.durationMs)) &&
+    (event.sourceOffsetMinutes === null || Number.isSafeInteger(event.sourceOffsetMinutes))
+  );
+}
+
+/** Hashing and serializing need no database, so callers do this before taking
+ * the write lock and other mirror writers only wait for SQL. */
 export function preparePeerEvents(
   environmentId: string,
   slug: string,
   events: MachineEventInput[],
 ): PreparedEvents {
-  const batches: PreparedEvents["batches"] = [];
-  for (let i = 0; i < events.length; i += 32) {
-    const rows = events.slice(i, i + 32).map((event) => ({
-      ...event,
-      eventId: liveEventId(slug, event.client, event.dedupKey),
-      environmentId,
-    }));
-    batches.push({ eventIds: rows.map((e) => e.eventId), bindings: rows.flatMap(eventBindings) });
+  const batches: PreparedBatch[] = [];
+  for (let i = 0; i < events.length; i += JSON_BATCH) {
+    const batch = events.slice(i, i + JSON_BATCH);
+    const eventIds = batch.map((event) => liveEventId(slug, event.client, event.dedupKey));
+    const rows = batch.map((event, n) =>
+      eventBindings({ ...event, eventId: eventIds[n]!, environmentId }),
+    );
+    const json = batch.every(exactInJson) ? JSON.stringify(rows) : null;
+    const safe = json !== null && !UNSAFE_ESCAPE.test(json);
+    batches.push({ eventIds, json: safe ? json : null, rows });
   }
   return { environmentId, batches };
 }
+
+const upsert = (source: string) => `
+  insert into usage_events (${columns.join(",")}) ${source}
+  on conflict(event_id) do update set ${contentColumns.map((c) => `${c}=excluded.${c}`).join(",")}
+  where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
+/** Every value crosses the native bridge on its own when bound, which costs a
+ * phone more than the insert itself. `where true` keeps SQLite from reading
+ * `on conflict` as a join constraint. */
+const upsertJson = upsert(
+  `select ${columns.map((_, i) => `value->>${i}`).join(",")} from json_each(?) where true`,
+);
+const upsertColumns = (rows: number) =>
+  upsert(`values ${Array(rows).fill(`(${Array(columns.length).fill("?").join(",")})`).join(",")}`);
 
 /** Caller owns transaction and write lock. Changed count excludes overlap
  * duplicates. Machine corrections replace existing content in place. During a
@@ -77,43 +119,24 @@ export async function mergePeerEvents(
   trackInserted = false,
 ): Promise<number> {
   let changed = 0;
-  // Which ids already exist is asked once per 500 rows, not once per insert
-  // batch: a reconciliation of unchanged history is mostly these lookups.
-  let known: Set<string> | null = null;
-  if (trackInserted) {
-    known = new Set();
-    const eventIds = batches.flatMap((batch) => batch.eventIds);
-    for (let i = 0; i < eventIds.length; i += 500) {
-      assertActive();
-      const ids = eventIds.slice(i, i + 500);
-      const rows = await db.getAllAsync<{ event_id: string }>(
-        `select event_id from usage_events where event_id in (${ids.map(() => "?").join(",")})`,
-        ids,
-      );
-      for (const row of rows) known.add(row.event_id);
-    }
-  }
-  for (const { eventIds, bindings } of batches) {
+  for (const { eventIds, json, rows } of batches) {
     assertActive();
-    const conflict = `
-      on conflict(event_id) do update set ${contentColumns
-        .map((c) => `${c}=excluded.${c}`)
-        .join(",")}
-      where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
-    const result = await db.runAsync(
-      `insert into usage_events (${columns.join(",")})
-      values ${eventIds.map(() => `(${Array(columns.length).fill("?").join(",")})`).join(",")}${conflict}`,
-      bindings,
-    );
-    changed += result.changes;
-    const seen = known;
-    const inserted = seen === null ? [] : eventIds.filter((id) => !seen.has(id));
-    if (inserted.length > 0)
+    // Before the rows themselves, while the new ones are still missing.
+    if (trackInserted)
       await db.runAsync(
         `insert or ignore into reconcile_new_events (environment_id, event_id)
-         values ${inserted.map(() => "(?, ?)").join(",")}`,
-        inserted.flatMap((id) => [environmentId, id]),
+         select ?, value from json_each(?)
+         where not exists (select 1 from usage_events where event_id = value)`,
+        [environmentId, JSON.stringify(eventIds)],
       );
+    assertActive();
+    if (json !== null) changed += (await db.runAsync(upsertJson, [json])).changes;
+    else
+      for (let i = 0; i < rows.length; i += COLUMN_BATCH) {
+        assertActive();
+        const chunk = rows.slice(i, i + COLUMN_BATCH);
+        changed += (await db.runAsync(upsertColumns(chunk.length), chunk.flat())).changes;
+      }
   }
   assertActive();
   return changed;
