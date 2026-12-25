@@ -15,6 +15,7 @@ import { configSchema } from "../../reporter/src/config";
 import { SystemMetricHistory } from "../../reporter/src/system-metrics";
 import { httpLiveApiFor, liveEventId, type MachineMetricInput } from "@burn/sync-api";
 import { addDirectMachine, pullDirectFromMachines } from "../src/lib/direct";
+import { simulateChurn, type ChurnCounts } from "./churn-sim";
 import { mirrorFixture } from "./mirror-fixture";
 
 const base = JSON.parse(
@@ -149,4 +150,17 @@ test("the mirror converges on a changing machine history through expired cursors
       seed, missing: 0, stale: 0, extra: 0,
     });
   }
+}, 120_000);
+
+test("reconciling only changed days converges through prunes, moves, outages, drops, kills and downgrades", async () => {
+  const total: Partial<ChurnCounts> = {};
+  for (const [seed, pageRows] of [[1, 25], [2, 60], [3, 25], [4, 60]] as const) {
+    const counts = await simulateChurn(seed, { pageRows });
+    for (const [name, count] of Object.entries(counts)) total[name as keyof ChurnCounts] = (total[name as keyof ChurnCounts] ?? 0) + count;
+  }
+  // The path under test really ran, in every shape.
+  expect(total.checks).toBe(16);
+  expect(total.plannedRanges).toBeGreaterThan(20);
+  for (const name of ["resumedPlans", "completedPlans", "expiredPlans", "downgradedPlans", "drops", "kills"] as const)
+    expect({ name, ran: total[name]! > 0 }).toEqual({ name, ran: true });
 }, 120_000);
