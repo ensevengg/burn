@@ -36,17 +36,17 @@ async function text(path: string): Promise<string | null> {
   }
 }
 
-async function linuxHwmonTemperatures(): Promise<Map<string, number[]>> {
+async function linuxHwmonTemperatures(sysfs: string): Promise<Map<string, number[]>> {
   const found = new Map<string, number[]>();
   let entries;
   try {
-    entries = await readdir("/sys/class/hwmon", { withFileTypes: true });
+    entries = await readdir(`${sysfs}/class/hwmon`, { withFileTypes: true });
   } catch {
     return found;
   }
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    const link = `/sys/class/hwmon/${entry.name}`;
+    const link = `${sysfs}/class/hwmon/${entry.name}`;
     let root = link;
     try {
       root = await realpath(link);
@@ -79,14 +79,51 @@ function hottest(map: Map<string, number[]>, names: RegExp): number | null {
   return values.length === 0 ? null : Math.max(...values);
 }
 
-async function nvidiaGpu(): Promise<{ utilization: number; temperature: number | null } | null> {
-  const command = platform() === "win32" ? "nvidia-smi.exe" : "nvidia-smi";
+interface GpuReading {
+  utilization: number;
+  temperature: number | null;
+  /** Every discrete GPU is powered down, so another GPU is driving the machine. */
+  asleep?: boolean;
+}
+
+/** PCI addresses of the GPUs bound to the NVIDIA driver, split by whether they
+ * are powered down. Reading these files never wakes a device. Only GPUs known
+ * to be asleep count as such: an unreadable or unsupported status is awake. */
+async function linuxNvidiaPower(sysfs: string): Promise<{ awake: string[]; asleep: string[] }> {
+  const driver = `${sysfs}/bus/pci/drivers/nvidia`;
+  const found = { awake: [] as string[], asleep: [] as string[] };
+  let entries: string[];
   try {
-    const { stdout } = await spawnRunner(
-      { command, prefix: [] },
-      ["--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
-      2_000,
-    );
+    entries = await readdir(driver);
+  } catch {
+    return found;
+  }
+  await Promise.all(entries.filter((name) => /^[0-9a-f]+:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i.test(name)).map(async (address) => {
+    // A suspending GPU is already idle; querying it would only power it back up.
+    const status = await text(`${driver}/${address}/power/runtime_status`);
+    (status === "suspended" || status === "suspending" ? found.asleep : found.awake).push(address);
+  }));
+  return found;
+}
+
+function nvidiaSmi(args: string[]): Promise<string> {
+  const command = platform() === "win32" ? "nvidia-smi.exe" : "nvidia-smi";
+  return spawnRunner({ command, prefix: [] }, args, 2_000).then(({ stdout }) => stdout);
+}
+
+/** nvidia-smi powers up a sleeping GPU, which costs far more than the reading
+ * and keeps a laptop's discrete GPU awake, so sleeping ones are left alone.
+ * Without a visible NVIDIA PCI driver it still runs: absence there does not
+ * prove absence (WSL, containers and Tegra boards have no such entry). */
+async function nvidiaGpu(sysfs: string | null, smi: (args: string[]) => Promise<string>): Promise<GpuReading | null> {
+  const { awake, asleep } = sysfs === null ? { awake: [], asleep: [] } : await linuxNvidiaPower(sysfs);
+  if (asleep.length > 0 && awake.length === 0) return { utilization: 0, temperature: null, asleep: true };
+  try {
+    const stdout = await smi([
+      ...(asleep.length > 0 ? ["-i", awake.sort().join(",")] : []),
+      "--query-gpu=utilization.gpu,temperature.gpu",
+      "--format=csv,noheader,nounits",
+    ]);
     const rows = stdout.trim().split(/\r?\n/).map((row) => row.split(",").map((part) => Number(part.trim())));
     const valid = rows.filter((row) => Number.isFinite(row[0]));
     if (valid.length === 0) return null;
@@ -101,16 +138,16 @@ async function nvidiaGpu(): Promise<{ utilization: number; temperature: number |
   }
 }
 
-async function linuxGpuBusy(): Promise<number | null> {
+async function linuxGpuBusy(sysfs: string): Promise<number | null> {
   let cards;
   try {
-    cards = await readdir("/sys/class/drm", { withFileTypes: true });
+    cards = await readdir(`${sysfs}/class/drm`, { withFileTypes: true });
   } catch {
     return null;
   }
   const values: number[] = [];
   for (const card of cards.filter((entry) => /^card\d+$/.test(entry.name))) {
-    const reading = await text(`/sys/class/drm/${card.name}/device/gpu_busy_percent`);
+    const reading = await text(`${sysfs}/class/drm/${card.name}/device/gpu_busy_percent`);
     if (reading === null || reading === "") continue;
     const value = Number(reading);
     if (Number.isFinite(value) && value >= 0 && value <= 100) values.push(value);
@@ -123,17 +160,22 @@ export interface SystemMetricDeps {
   cpuLoad?: () => Promise<number>;
   memory?: () => { total: number; free: number };
   hwmon?: () => Promise<Map<string, number[]>>;
-  gpu?: () => Promise<{ utilization: number; temperature: number | null } | null>;
+  gpu?: () => Promise<GpuReading | null>;
+  platform?: NodeJS.Platform;
+  /** Mount point of sysfs, for tests. */
+  sysfs?: string;
+  nvidiaSmi?: (args: string[]) => Promise<string>;
 }
 
 /** Best-effort sensors: unsupported temperatures stay null; values are never invented. */
 export async function collectSystemMetric(deps: SystemMetricDeps = {}): Promise<MachineMetricInput> {
+  const sysfs = (deps.platform ?? platform()) === "linux" ? deps.sysfs ?? "/sys" : null;
   const memory = (deps.memory ?? (() => ({ total: totalmem(), free: freemem() })))();
   const [load, sensors, discreteGpu, sysfsGpuBusy] = await Promise.all([
     (deps.cpuLoad ?? cpuLoadPct)(),
-    platform() === "linux" ? (deps.hwmon ?? linuxHwmonTemperatures)() : Promise.resolve(new Map<string, number[]>()),
-    (deps.gpu ?? nvidiaGpu)(),
-    platform() === "linux" ? linuxGpuBusy() : Promise.resolve(null),
+    sysfs === null ? new Map<string, number[]>() : deps.hwmon?.() ?? linuxHwmonTemperatures(sysfs),
+    deps.gpu?.() ?? nvidiaGpu(sysfs, deps.nvidiaSmi ?? nvidiaSmi),
+    sysfs === null ? null : linuxGpuBusy(sysfs),
   ]);
   const ramUsed = memory.total <= 0 ? 0 : ((memory.total - memory.free) / memory.total) * 100;
   const sysfsGpuTemp = hottest(sensors, /amdgpu|nouveau|i915/);
@@ -143,7 +185,9 @@ export async function collectSystemMetric(deps: SystemMetricDeps = {}): Promise<
     cpuTempC: hottest(sensors, /coretemp|k10temp|zenpower|cpu_thermal|acpitz/),
     ramUsedPct: Number(Math.min(100, Math.max(0, ramUsed)).toFixed(1)),
     ramTempC: hottest(sensors, /spd5118|jc42|dimm|dram|memory/),
-    gpuUtilPct: discreteGpu === null
+    // While the discrete GPU sleeps, the integrated one does all the work: show
+    // its load beside its temperature, not a 0% that hides it.
+    gpuUtilPct: discreteGpu === null || (discreteGpu.asleep && sysfsGpuBusy !== null)
       ? sysfsGpuBusy
       : Number(discreteGpu.utilization.toFixed(1)),
     gpuTempC: discreteGpu?.temperature ?? sysfsGpuTemp,
