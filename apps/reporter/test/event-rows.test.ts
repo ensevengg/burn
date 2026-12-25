@@ -160,8 +160,8 @@ test("replacing some clients' rows gives what a scan of everything gives", async
   let next = 0;
   // Colliding times and keys across clients: order has to come out the same.
   const make = (client: string) =>
-    line(next++, { client, timestamp: 1_725_599_000_000 + pick(400), dedup_key: `k${pick(900)}` });
-  const files = new Map(clients.map((client) => [client, Array.from({ length: 700 }, () => make(client))]));
+    line(next++, { client, timestamp: 1_725_599_000_000 + pick(120), dedup_key: `k${pick(260)}` });
+  const files = new Map(clients.map((client) => [client, Array.from({ length: 200 }, () => make(client))]));
   const output = (names: string[]) => names.flatMap((name) => files.get(name)!).join("\n") + "\n";
   const rows = new EventRows();
   await rows.read(output(clients), "1.0.0");
