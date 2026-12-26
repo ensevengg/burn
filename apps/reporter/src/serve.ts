@@ -23,6 +23,7 @@ import { pairingLink, renderQr } from "./pair.js";
 import { configPath, loadOrInitConfig, reporterPort, type BurnConfig } from "./config.js";
 import {
   fetchUsage,
+  prepareTokscale,
   spawnRunner,
   TokscaleError,
   tokscaleQuotaInputs,
@@ -642,6 +643,7 @@ export async function runServe(args: Map<string, string>): Promise<void> {
       }
     },
   });
+  prepareTokscale(config.tokscalePin);
   await new Promise<void>((resolve) => {
     const shutdown = () => {
       process.removeListener("SIGINT", shutdown);

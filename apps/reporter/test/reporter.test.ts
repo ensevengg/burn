@@ -5,7 +5,7 @@ import { platform } from "node:os";
 import { join } from "node:path";
 import { TOKSCALE_PIN } from "@burn/sync-api";
 import { configSchema, loadConfig, saveConfig, configPath } from "../src/config.js";
-import { usageReportSchema } from "../src/tokscale.js";
+import { fetchUsage, prepareTokscale, usageReportSchema } from "../src/tokscale.js";
 import { createLiveFetch } from "../src/serve.js";
 import { MachineSnapshots } from "../src/snapshots.js";
 import { detectOsKind, tokscaleQuotaInputs, runInit } from "../src/commands.js";
@@ -237,4 +237,33 @@ esac
       stop();
     }
   });
+});
+
+test.skipIf(platform() === "win32")("tokscale is found ahead of the first quota request, which looks again if that failed", async () => {
+  const log = join(dir, "log");
+  const path = process.env["PATH"];
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+  for (const name of ["bun", "npx", "tokscale"]) {
+    writeFileSync(join(dir, name), `#!/bin/sh
+echo "${name} $*" >> "${log}"
+[ -e "${dir}/online" ] || exit 1
+case "$*" in *--version*) echo "tokscale 9.9.9";; *) echo "[]";; esac
+`);
+    chmodSync(join(dir, name), 0o755);
+  }
+  process.env["PATH"] = `${dir}:/usr/bin:/bin`;
+  try {
+    prepareTokscale("9.9.9");
+    while (calls().length < 3) await Bun.sleep(5);
+    expect(calls()).toEqual(["bun x tokscale@9.9.9 --version", "npx -y tokscale@9.9.9 --version", "tokscale --version"]);
+    await Bun.sleep(20);
+    writeFileSync(join(dir, "online"), "");
+    prepareTokscale("9.9.9");
+    while (calls().length < 4) await Bun.sleep(5);
+    // Shares or reuses that lookup: nothing is probed twice.
+    expect(await fetchUsage("9.9.9")).toEqual([]);
+    expect(calls().slice(3)).toEqual(["bun x tokscale@9.9.9 --version", "bun x tokscale@9.9.9 usage --json"]);
+  } finally {
+    process.env["PATH"] = path;
+  }
 });
