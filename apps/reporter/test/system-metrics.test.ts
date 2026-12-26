@@ -62,7 +62,7 @@ describe("sleeping NVIDIA GPUs", () => {
   };
 
   /** One sample over a fake sysfs, with the nvidia-smi calls it made. */
-  async function sample(files: Record<string, string>, options: { os?: NodeJS.Platform; smi?: string | null } = {}) {
+  async function sample(files: Record<string, string>, options: { os?: NodeJS.Platform; smi?: string | null; busy?: number[] } = {}) {
     const sysfs = mkdtempSync(join(tmpdir(), "burn-sysfs-"));
     roots.push(sysfs);
     for (const [path, content] of Object.entries(files)) {
@@ -70,10 +70,15 @@ describe("sleeping NVIDIA GPUs", () => {
       writeFileSync(join(sysfs, path), content);
     }
     const calls: string[][] = [];
+    const busy = [...(options.busy ?? [])];
     const metric = await collectSystemMetric({
       cpuLoad: async () => 1,
       platform: options.os ?? "linux",
       sysfs,
+      gpuReadPause: async () => {
+        const next = busy.shift();
+        if (next !== undefined) writeFileSync(join(sysfs, "class/drm/card2/device/gpu_busy_percent"), `${next}\n`);
+      },
       nvidiaSmi: async (args) => {
         calls.push(args);
         if (options.smi === null) throw new Error("nvidia-smi failed");
@@ -92,6 +97,11 @@ describe("sleeping NVIDIA GPUs", () => {
   test("the integrated GPU's own load and temperature show while the discrete one sleeps", async () => {
     expect(await sample({ ...status(A, "suspended"), ...integrated })).toEqual({ calls: [], gpu: [37, 51] });
     expect(await sample({ ...status(A, "active"), ...integrated })).toEqual({ calls: [QUERY], gpu: [12, 70] });
+  });
+
+  test("a momentary spike of the integrated GPU is averaged out", async () => {
+    const files = { ...status(A, "suspended"), ...integrated, "class/drm/card2/device/gpu_busy_percent": "100\n" };
+    expect((await sample(files, { busy: [0, 0, 0, 0, 0, 0, 0, 0, 0] })).gpu).toEqual([10, 51]);
   });
 
   test.each(["active", "resuming", "unsupported", "error", ""])("status '%s' is queried exactly as before", async (value) => {

@@ -138,21 +138,33 @@ async function nvidiaGpu(sysfs: string | null, smi: (args: string[]) => Promise<
   }
 }
 
-async function linuxGpuBusy(sysfs: string): Promise<number | null> {
+const GPU_READS = 10;
+const GPU_READ_GAP_MS = 80;
+
+/** The kernel's figure is one instant, not an average: an idle integrated GPU
+ * reads anything from 0 to 100. Average several reads per card. */
+async function linuxGpuBusy(sysfs: string, pause: () => Promise<void>): Promise<number | null> {
   let cards;
   try {
     cards = await readdir(`${sysfs}/class/drm`, { withFileTypes: true });
   } catch {
     return null;
   }
-  const values: number[] = [];
-  for (const card of cards.filter((entry) => /^card\d+$/.test(entry.name))) {
-    const reading = await text(`${sysfs}/class/drm/${card.name}/device/gpu_busy_percent`);
-    if (reading === null || reading === "") continue;
-    const value = Number(reading);
-    if (Number.isFinite(value) && value >= 0 && value <= 100) values.push(value);
+  const names = cards.filter((entry) => /^card\d+$/.test(entry.name)).map((entry) => entry.name);
+  const reads = new Map<string, number[]>();
+  for (let round = 0; round < GPU_READS; round++) {
+    if (round > 0) await pause();
+    for (const name of names) {
+      const reading = await text(`${sysfs}/class/drm/${name}/device/gpu_busy_percent`);
+      if (reading === null || reading === "") continue;
+      const value = Number(reading);
+      if (Number.isFinite(value) && value >= 0 && value <= 100) reads.set(name, [...(reads.get(name) ?? []), value]);
+    }
+    // No card reports a load here, so there is nothing to wait for.
+    if (reads.size === 0) return null;
   }
-  return values.length === 0 ? null : Math.max(...values);
+  const averages = [...reads.values()].map((values) => values.reduce((sum, value) => sum + value, 0) / values.length);
+  return Number(Math.max(...averages).toFixed(1));
 }
 
 export interface SystemMetricDeps {
@@ -165,6 +177,8 @@ export interface SystemMetricDeps {
   /** Mount point of sysfs, for tests. */
   sysfs?: string;
   nvidiaSmi?: (args: string[]) => Promise<string>;
+  /** Wait between GPU load reads, for tests. */
+  gpuReadPause?: () => Promise<void>;
 }
 
 /** Best-effort sensors: unsupported temperatures stay null; values are never invented. */
@@ -175,7 +189,7 @@ export async function collectSystemMetric(deps: SystemMetricDeps = {}): Promise<
     (deps.cpuLoad ?? cpuLoadPct)(),
     sysfs === null ? new Map<string, number[]>() : deps.hwmon?.() ?? linuxHwmonTemperatures(sysfs),
     deps.gpu?.() ?? nvidiaGpu(sysfs, deps.nvidiaSmi ?? nvidiaSmi),
-    sysfs === null ? null : linuxGpuBusy(sysfs),
+    sysfs === null ? null : linuxGpuBusy(sysfs, deps.gpuReadPause ?? (() => new Promise((resolve) => setTimeout(resolve, GPU_READ_GAP_MS)))),
   ]);
   const ramUsed = memory.total <= 0 ? 0 : ((memory.total - memory.free) / memory.total) * 100;
   const sysfsGpuTemp = hottest(sensors, /amdgpu|nouveau|i915/);
