@@ -27,7 +27,7 @@ import type { SQLiteDatabase } from "expo-sqlite";
 import { invalidateEventCache } from "../data/repository";
 import { withWriteLock } from "./writelock";
 import { syncGeneration, publishMirrorChange, publishPullProgress } from "./sync-state";
-import { describeFailure, withTimeout } from "./transport";
+import { describeFailure, linkedSignals, withTimeout } from "./transport";
 
 export interface DirectMachine {
   id: string;
@@ -86,10 +86,48 @@ export interface DirectPullOptions {
 
 const inFlight = new WeakMap<SQLiteDatabase, Promise<DirectPullStatus[]>>();
 const inFlightController = new WeakMap<SQLiteDatabase, AbortController>();
-const inFlightOptions = new WeakMap<SQLiteDatabase, DirectPullOptions>();
+const inFlightPass = new WeakMap<SQLiteDatabase, OpenPass>();
 const cancellationEpochs = new WeakMap<SQLiteDatabase, number>();
 
 type ChannelResult = { count: number; error: string | null };
+interface ChannelReads {
+  quotas?: Promise<ChannelResult>;
+  metrics?: Promise<ChannelResult>;
+}
+/** The pass in flight. An offline machine or a slow quota read can keep it
+ * open long after other machines answered; a refresh meanwhile asks those
+ * again within the pass instead of settling for the answers it already had. */
+interface OpenPass {
+  options: DirectPullOptions;
+  /** Machines a refresh may ask again: every event the last ask was after is
+   * in, or the ask failed. So a machine's event windows never overlap, and
+   * one with history left to fetch is left to its continuation. */
+  answered: Set<string>;
+  /** Asks not finished yet, per machine; it has settled when none is left. */
+  asking: Map<string, number>;
+  /** The machine's latest ask. The next one records its outcome after it. */
+  last: Map<string, Promise<unknown>>;
+  /** Quota and health reads, made once per pass unless they failed. */
+  reads: Map<string, ChannelReads>;
+  /** Newest finished status per machine. */
+  results: Map<string, DirectPullStatus>;
+}
+
+/** One ask is over; without a status it was cancelled. */
+function settleAsk(db: SQLiteDatabase, pass: OpenPass, id: string, status?: DirectPullStatus): void {
+  const left = (pass.asking.get(id) ?? 1) - 1;
+  pass.asking.set(id, left);
+  if (status) pass.results.set(id, status);
+  if (!status || status.state !== "live") pass.answered.add(id);
+  const newest = pass.results.get(id);
+  if (left === 0 && newest && inFlightPass.get(db) === pass)
+    publishPullProgress(db, { kind: "settled", environmentId: id, state: newest.state });
+}
+
+function newestStatuses(pass: OpenPass, statuses: DirectPullStatus[]): DirectPullStatus[] {
+  return statuses.map((status) => pass.results.get(status.environmentId) ?? status);
+}
+
 const lastChannels = new WeakMap<
   SQLiteDatabase,
   Map<string, { quotas?: ChannelResult; metrics?: ChannelResult }>
@@ -505,7 +543,8 @@ export async function removeDirectMachine(
 /**
  * Probe every registered machine and merge its tail. Same concurrency and
  * cancellation contract as all mirror writers: compatible calls share the
- * pending result, and reset/disconnect aborts before any commit.
+ * running pass (which asks machines that already answered again), and
+ * reset/disconnect aborts before any commit.
  */
 export function pullDirectFromMachines(
   db: SQLiteDatabase,
@@ -517,7 +556,15 @@ export function pullDirectFromMachines(
   const epoch = cancellationEpochs.get(db) ?? 0;
   const existing = inFlight.get(db);
   if (existing) {
-    const running = inFlightOptions.get(db)!;
+    const pass = inFlightPass.get(db)!;
+    const running = pass.options;
+    if (
+      !running.full && !running.continuation && !options.full && !options.continuation &&
+      (!running.environmentId || running.environmentId === options.environmentId)
+    ) {
+      const again = [...pass.answered].filter((id) => !options.environmentId || id === options.environmentId);
+      if (again.length > 0) return askAgain(db, existing, pass, again, options);
+    }
     // Any pass resumes pending backfills, but a continuation skips quota and
     // health requests, so it cannot stand in for a regular refresh.
     if (
@@ -552,13 +599,17 @@ export function pullDirectFromMachines(
     if (syncGeneration(db) !== generation || internal.signal.aborted)
       throw new LiveError("direct pull cancelled");
   };
-  const pending = pullDirectUnlocked(db, options, internal.signal, assertActive)
+  const pass: OpenPass = {
+    options, answered: new Set(), asking: new Map(), last: new Map(), reads: new Map(), results: new Map(),
+  };
+  const pending = pullDirectUnlocked(db, options, internal.signal, assertActive, pass)
+    .then((statuses) => newestStatuses(pass, statuses))
     .finally(() => {
       callerSignal?.removeEventListener("abort", relayCaller);
       if (inFlight.get(db) === pending) {
         inFlight.delete(db);
         inFlightController.delete(db);
-        inFlightOptions.delete(db);
+        inFlightPass.delete(db);
       }
     })
     .catch((err: unknown) => {
@@ -567,8 +618,85 @@ export function pullDirectFromMachines(
       throw err;
     });
   inFlight.set(db, pending);
-  inFlightOptions.set(db, options);
+  inFlightPass.set(db, pass);
   return pending;
+}
+
+/** Ask machines that already answered `pass` again, keeping it open until
+ * they settle. The caller's signal cancels only these asks. */
+function askAgain(
+  db: SQLiteDatabase,
+  existing: Promise<DirectPullStatus[]>,
+  pass: OpenPass,
+  again: string[],
+  options: DirectPullOptions,
+): Promise<DirectPullStatus[]> {
+  const generation = syncGeneration(db);
+  const linked = linkedSignals(inFlightController.get(db)!.signal, options.signal);
+  const assertActive = (): void => {
+    if (syncGeneration(db) !== generation || linked.signal.aborted)
+      throw new LiveError("direct pull cancelled");
+  };
+  for (const id of again) {
+    pass.answered.delete(id);
+    pass.asking.set(id, (pass.asking.get(id) ?? 0) + 1);
+  }
+  publishPullProgress(db, {
+    kind: "begin",
+    machines: [...pass.asking].filter(([, asks]) => asks > 0).map(([id]) => id),
+  });
+  const asks = Promise.all(
+    again.map(async (environmentId) => {
+      let status: DirectPullStatus | undefined;
+      try {
+        [status] = await pullDirectUnlocked(db, { ...options, environmentId }, linked.signal, assertActive, pass, true);
+        return status ? [status] : [];
+      } finally {
+        settleAsk(db, pass, environmentId, status);
+      }
+    }),
+  ).then((lists) => lists.flat());
+  const shared = Promise.all([existing, asks.catch(() => {})])
+    .then(([statuses]) => newestStatuses(pass, statuses))
+    .finally(() => {
+      linked.cancel();
+      if (inFlight.get(db) === shared) {
+        inFlight.delete(db);
+        inFlightController.delete(db);
+        inFlightPass.delete(db);
+      }
+    });
+  shared.catch(() => {});
+  inFlight.set(db, shared);
+  // One machine's refresh is done with that machine; the rest of the pass is
+  // not its business.
+  if (options.environmentId) return asks;
+  return Promise.all([shared, asks]).then(([statuses]) => statuses);
+}
+
+/** A machine asked again while its quota or health read still runs, or has just
+ * succeeded, shares that read: a late answer then has no newer one to undo, and
+ * repeated refreshes do not pile up slow reads. A failed read is repeated. */
+function oncePerPass(
+  pass: OpenPass,
+  id: string,
+  channel: keyof ChannelReads,
+  read: () => Promise<ChannelResult>,
+): Promise<ChannelResult> {
+  let reads = pass.reads.get(id);
+  if (!reads) pass.reads.set(id, (reads = {}));
+  const shared = reads[channel];
+  const again = () => {
+    const next = read();
+    reads[channel] = next;
+    const drop = () => {
+      if (reads[channel] === next) delete reads[channel];
+    };
+    next.then((result) => { if (result.error !== null) drop(); }, drop);
+    return next;
+  };
+  // Rejected means cancelled with the ask that started it, not with this one.
+  return shared ? shared.catch(again) : again();
 }
 
 /** One pass over the registered machines (or the continuation's pending
@@ -580,6 +708,9 @@ async function pullDirectUnlocked(
   options: DirectPullOptions,
   probeSignal: AbortSignal,
   assertActive: () => void,
+  pass: OpenPass,
+  /** Asking a machine of the open pass again: `askAgain` tracks progress. */
+  joining = false,
 ): Promise<DirectPullStatus[]> {
   const now = options.now ?? Date.now;
   assertActive();
@@ -600,9 +731,18 @@ async function pullDirectUnlocked(
   assertActive();
   if (machines.length === 0) return [];
 
-  publishPullProgress(db, { kind: "begin", machines: machines.map((machine) => machine.id) });
+  if (!joining) {
+    for (const machine of machines) pass.asking.set(machine.id, 1);
+    publishPullProgress(db, { kind: "begin", machines: machines.map((machine) => machine.id) });
+  }
   const statuses = await Promise.all(
-    machines.map((machine) => (async (): Promise<DirectPullStatus> => {
+    machines.map((machine) => {
+      const earlier = pass.last.get(machine.id);
+      const recordOutcome = async (error: string | null, unreachable = false) => {
+        await earlier;
+        await persistDirectError(db, machine.id, error, assertActive, unreachable);
+      };
+      const ask = (async (): Promise<DirectPullStatus> => {
       const started = now();
       const base: DirectPullStatus = {
         environmentId: machine.id,
@@ -667,12 +807,7 @@ async function pullDirectUnlocked(
         }
         assertActive();
         if (ping.slug !== machine.slug) {
-          await persistDirectError(
-            db,
-            machine.id,
-            `Endpoint identity changed to ${ping.slug}`,
-            assertActive,
-          );
+          await recordOutcome(`Endpoint identity changed to ${ping.slug}`);
           return {
             ...base,
             state: "skipped",
@@ -712,7 +847,7 @@ async function pullDirectUnlocked(
         });
         publishMirrorChange(db, "machines");
         const memo = channelMemo(db, machine.id);
-        const quotaTask: Promise<ChannelResult> =
+        const quotaTask = oncePerPass(pass, machine.id, "quotas", (): Promise<ChannelResult> =>
           options.continuation && memo.quotas
             ? Promise.resolve(memo.quotas)
             : (async (): Promise<ChannelResult> => {
@@ -763,8 +898,8 @@ async function pullDirectUnlocked(
           } finally {
             timeout.cancel();
           }
-        })().then((result) => (memo.quotas = result));
-        const metricsTask: Promise<ChannelResult> =
+        })().then((result) => (memo.quotas = result)));
+        const metricsTask = oncePerPass(pass, machine.id, "metrics", (): Promise<ChannelResult> =>
           options.continuation && memo.metrics
             ? Promise.resolve(memo.metrics)
             : (async (): Promise<ChannelResult> => {
@@ -807,7 +942,7 @@ async function pullDirectUnlocked(
             if (err instanceof LiveError && err.status === 404) return { count: 0, error: null };
             return { count: 0, error: (err as Error).message };
           } finally { timeout.cancel(); }
-        })().then((result) => (memo.metrics = result));
+        })().then((result) => (memo.metrics = result)));
         // Channels publish independently, including health when event scans fail.
         const eventTask = (async () => {
           const stored = options.full
@@ -1136,6 +1271,7 @@ async function pullDirectUnlocked(
                 );
               });
               publishMirrorChange(db, "machines");
+              pass.answered.add(machine.id);
               return { pulled, scanMs, hasMore: false };
             }
             seenCursors.add(page.nextCursor!);
@@ -1157,7 +1293,7 @@ async function pullDirectUnlocked(
             : { count: 0, error: (quotas.reason as Error).message };
         if (events.status === "rejected") {
           const failure = describeFailure(events.reason);
-          await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
+          await recordOutcome(failure.error, failure.state === "offline");
           return {
             ...base,
             ...failure,
@@ -1169,12 +1305,7 @@ async function pullDirectUnlocked(
             elapsedMs: now() - started,
           };
         }
-        await persistDirectError(
-          db,
-          machine.id,
-          quotaResult.error ?? metricResult.error,
-          assertActive,
-        );
+        await recordOutcome(quotaResult.error ?? metricResult.error);
         return {
           ...base,
           pulledEvents: events.value.pulled,
@@ -1191,15 +1322,19 @@ async function pullDirectUnlocked(
       } catch (err) {
         assertActive();
         const failure = describeFailure(err);
-        await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
+        await recordOutcome(failure.error, failure.state === "offline");
         return { ...base, ...failure, elapsedMs: now() - started };
       }
-    })().then((status) => {
-      // Each machine settles on its own clock; the UI shows progress without
-      // waiting for the slowest (usually offline) machine.
-      publishPullProgress(db, { kind: "settled", environmentId: machine.id, state: status.state });
-      return status;
-    })),
+      })();
+      pass.last.set(machine.id, ask.catch(() => {}));
+      if (joining) return ask;
+      return ask.then((status) => {
+        // Each machine settles on its own clock; the UI shows progress without
+        // waiting for the slowest (usually offline) machine.
+        settleAsk(db, pass, machine.id, status);
+        return status;
+      });
+    }),
   );
   return statuses;
 }
@@ -1209,7 +1344,7 @@ export function cancelDirectPull(db: SQLiteDatabase): void {
   inFlightController.get(db)?.abort();
   inFlightController.delete(db);
   inFlight.delete(db);
-  inFlightOptions.delete(db);
+  inFlightPass.delete(db);
 }
 async function persistDirectError(
   db: SQLiteDatabase,
