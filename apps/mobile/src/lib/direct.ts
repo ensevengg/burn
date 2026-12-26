@@ -25,7 +25,6 @@ import {
   type MachineQuotaInput,
 } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
-import { invalidateEventCache } from "../data/repository";
 import { withWriteLock } from "./writelock";
 import { syncGeneration, publishMirrorChange, publishPullProgress } from "./sync-state";
 import { describeFailure, withTimeout } from "./transport";
@@ -448,7 +447,6 @@ export async function addDirectMachine(
       );
       assertActive();
     });
-    invalidateEventCache(db);
   });
   publishMirrorChange(db, "machines");
   return { id, slug: ping.slug, displayName: ping.displayName };
@@ -497,7 +495,6 @@ export async function removeDirectMachine(
         await kvDelete(db, key);
       await forgetReconciliation(db, environmentId);
     });
-    invalidateEventCache(db);
   });
   lastChannels.get(db)?.delete(environmentId);
   publishMirrorChange(db, "machines");
@@ -1121,11 +1118,9 @@ async function pullDirectUnlocked(
                 }
                 assertActive();
               });
-              // Reconciliation and overlap pages are mostly unchanged; only
-              // committed changes may evict caches and refetch event screens.
-              if (changed) invalidateEventCache(db);
             });
             pulled += changed;
+            // Most reconciliation and overlap pages change nothing: no refetch.
             if (changed) publishMirrorChange(db, "events");
             if (done) {
               await withWriteLock(async () => {

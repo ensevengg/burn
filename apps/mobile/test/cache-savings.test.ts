@@ -1,14 +1,16 @@
 /** Cache savings travel per message from the machine; the phone only sums. */
 import { expect, test } from "bun:test";
+import type { SQLiteDatabase } from "expo-sqlite";
 import type { LiveApi, LivePing, MachineEventInput } from "@burn/sync-api";
 import { generateDemoDataset } from "../src/data/demo-generator";
-import { queryCacheSavings } from "../src/data/repository";
+import { queryWindowOverview } from "../src/data/repository";
 import { addDirectMachine, pullDirectFromMachines } from "../src/lib/direct";
 import { formatSignedCost, unpricedNote } from "../src/lib/format";
 import { mergePeerEvents, preparePeerEvents } from "../src/lib/mirror-writes";
 import { mirrorFixture } from "./mirror-fixture";
 
 const DAY = 86_400_000;
+const savingsOf = async (db: SQLiteDatabase) => (await queryWindowOverview(db, "UTC", null)).cacheSavings;
 const row = (key: string, occurredAtMs: number, over: Partial<MachineEventInput> = {}): MachineEventInput => ({
   client: "claude", providerId: "anthropic", modelId: "claude-opus-5-5", sessionId: "s", sessionTitle: null,
   workspaceKey: null, workspaceLabel: null, agent: null, occurredAtMs, sourceOffsetMinutes: 0,
@@ -21,7 +23,7 @@ const row = (key: string, occurredAtMs: number, over: Partial<MachineEventInput>
 test("savings sum priced rows and report the unpriced share of cached tokens", async () => {
   const fx = mirrorFixture();
   const merge = (...events: MachineEventInput[]) => mergePeerEvents(fx.db, preparePeerEvents("direct-a", "a", events), () => {});
-  const query = () => queryCacheSavings(fx.db, 0, 100);
+  const query = () => savingsOf(fx.db);
   expect(await query()).toBeNull();
   // A machine that does not report savings is unknown, not $0.
   await merge(row("old", 1));
@@ -32,7 +34,7 @@ test("savings sum priced rows and report the unpriced share of cached tokens", a
     // Filling a cache costs more than plain input.
     row("write", 3, { cacheReadTokens: 0, cacheWriteTokens: 100, cacheSavings: "-0.100000" }),
     row("local", 4, { modelId: "qwen3.5-4b", cacheSavings: "unpriced" }),
-    row("outside", 100, { cacheSavings: "9.000000" }),
+    row("outside", Date.now() + 2 * DAY, { cacheSavings: "9.000000" }),
   );
   const mixed = (await query())!;
   expect(mixed.usd).toBeCloseTo(0.4, 9);
@@ -95,7 +97,7 @@ test("history cached before savings existed is pulled once more, then never agai
   const state = { rows: bare, capable: false, clock: start };
   const { api, sinces, hashes } = machine(state, 2);
   const pull = (options = {}) => pullDirectFromMachines(fx.db, { apiFor: () => api, now: () => state.clock, ...options });
-  const savings = () => queryCacheSavings(fx.db, 0, start + DAY);
+  const savings = () => savingsOf(fx.db);
   await addDirectMachine(fx.db, "http://win", { apiFor: () => api, now: () => state.clock });
   await pull();
   expect(await savings()).toBeNull();
