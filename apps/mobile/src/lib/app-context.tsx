@@ -158,10 +158,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             ...(options.after === undefined ? {} : { after: options.after }),
             active: () => NativeAppState.currentState === "active",
           })
-        : await pullDirectFromMachines(db, { quotaFollowUpMs: QUOTA_FOLLOW_UP_MS, acceptAged: true, ...options });
+        : await pullDirectFromMachines(db, {
+            quotaFollowUpMs: QUOTA_FOLLOW_UP_MS,
+            acceptAged: true,
+            onAged: (environmentId, aged) => void followUp.current(environmentId, aged),
+            ...options,
+          });
       if (epoch !== lifecycle.current || (options.followUp && statuses.length === 0)) return;
-      for (const status of statuses)
-        if (status.aged !== undefined) void followUp.current(status.environmentId, status.aged);
       if (statuses.some((s) => s.hasMore) && NativeAppState.currentState === "active") {
         if (backfillTimer.current) clearTimeout(backfillTimer.current);
         backfillTimer.current = setTimeout(() => {

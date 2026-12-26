@@ -86,6 +86,9 @@ export interface DirectPullOptions {
   /** Take events from a snapshot older than this pull instead of waiting for
    * the machine's next scan. Statuses then say `aged`. */
   acceptAged?: boolean;
+  /** Called with a machine's `aged` as soon as its events are in: other
+   * machines or a slow quota read may hold the pass open much longer. */
+  onAged?: (environmentId: string, aged: number) => void;
   /** With `followUp`: the `aged` of the status it follows. */
   after?: number;
   /** Pull events alone, always up to date, without showing progress: the
@@ -107,6 +110,19 @@ interface ChannelReads {
   quotas?: Promise<ChannelResult>;
   metrics?: Promise<ChannelResult>;
 }
+/** One ask of one machine. */
+interface Turn {
+  followUp: boolean;
+  /** Settled once this ask requests no more events. */
+  over: Promise<void>;
+  end: () => void;
+}
+function newTurn(followUp: boolean): Turn {
+  let end = () => {};
+  const over = new Promise<void>((resolve) => (end = resolve));
+  return { followUp, over, end };
+}
+
 /** The pass in flight. An offline machine or a slow quota read can keep it
  * open long after other machines answered; a refresh meanwhile asks those
  * again within the pass instead of settling for the answers it already had. */
@@ -116,6 +132,8 @@ interface OpenPass {
    * in, or the ask failed. So a machine's event windows never overlap, and
    * one with history left to fetch is left to its continuation. */
   answered: Set<string>;
+  /** Who is asking each machine now, or asked it last. */
+  turns: Map<string, Turn>;
   /** Asks not finished yet, per machine; it has settled when none is left. */
   asking: Map<string, number>;
   /** The machine's latest ask. The next one records its outcome after it. */
@@ -126,12 +144,20 @@ interface OpenPass {
   results: Map<string, DirectPullStatus>;
 }
 
+/** This ask's events are in or it failed. A refresh that is already waiting to
+ * go next has taken the turn, and the machine is not free for another. */
+function free(pass: OpenPass, id: string, turn: Turn): void {
+  turn.end();
+  if (pass.turns.get(id) === turn) pass.answered.add(id);
+}
+
 /** One ask is over; without a status it was cancelled. */
-function settleAsk(db: SQLiteDatabase, pass: OpenPass, id: string, status?: DirectPullStatus): void {
-  const left = (pass.asking.get(id) ?? 1) - 1;
+function settleAsk(db: SQLiteDatabase, pass: OpenPass, id: string, turn: Turn, status?: DirectPullStatus): void {
+  // A follow-up joining the pass is not progress to wait for.
+  const left = (pass.asking.get(id) ?? 0) - (turn.followUp && !pass.options.followUp ? 0 : 1);
   pass.asking.set(id, left);
   if (status) pass.results.set(id, status);
-  if (!status || status.state !== "live") pass.answered.add(id);
+  if (!status || status.state !== "live") free(pass, id, turn);
   const newest = pass.results.get(id);
   if (left === 0 && newest && inFlightPass.get(db) === pass)
     publishPullProgress(db, { kind: "settled", environmentId: id, state: newest.state });
@@ -573,10 +599,16 @@ export function pullDirectFromMachines(
     const running = pass.options;
     if (
       !running.full && !running.continuation && !options.full && !options.continuation &&
-      !running.followUp && !options.followUp &&
-      (!running.environmentId || running.environmentId === options.environmentId)
+      !running.followUp && (!running.environmentId || running.environmentId === options.environmentId)
     ) {
-      const again = [...pass.answered].filter((id) => !options.environmentId || id === options.environmentId);
+      // A refresh does not settle for a running follow-up, which only brings
+      // what was there before an earlier pull: it goes next.
+      const again = [...pass.answered, ...[...pass.turns].filter(([, turn]) => turn.followUp).map(([id]) => id)]
+        .filter((id, i, all) => all.indexOf(id) === i && (!options.environmentId || id === options.environmentId));
+      if (options.followUp && !pass.answered.has(options.environmentId!))
+        // The pass is asking this machine later than the pull being followed,
+        // and is followed up itself if that answer is aged too.
+        return Promise.resolve([]);
       if (again.length > 0) return askAgain(db, existing, pass, again, options);
     }
     // Any pass resumes pending backfills, but a continuation skips quota and
@@ -615,7 +647,7 @@ export function pullDirectFromMachines(
       throw new LiveError("direct pull cancelled");
   };
   const pass: OpenPass = {
-    options, answered: new Set(), asking: new Map(), last: new Map(), reads: new Map(), results: new Map(),
+    options, answered: new Set(), turns: new Map(), asking: new Map(), last: new Map(), reads: new Map(), results: new Map(),
   };
   const pending = pullDirectUnlocked(db, options, internal.signal, assertActive, pass)
     .then((statuses) => newestStatuses(pass, statuses))
@@ -638,7 +670,8 @@ export function pullDirectFromMachines(
 }
 
 /** Ask machines that already answered `pass` again, keeping it open until
- * they settle. The caller's signal cancels only these asks. */
+ * they settle. The caller's signal cancels only these asks. A follow-up joins
+ * the same way, but shows no progress. */
 function askAgain(
   db: SQLiteDatabase,
   existing: Promise<DirectPullStatus[]>,
@@ -652,22 +685,28 @@ function askAgain(
     if (syncGeneration(db) !== generation || linked.signal.aborted)
       throw new LiveError("direct pull cancelled");
   };
-  for (const id of again) {
+  const turns = again.map((id) => {
+    const before = pass.turns.get(id);
+    const turn = newTurn(options.followUp === true);
     pass.answered.delete(id);
-    pass.asking.set(id, (pass.asking.get(id) ?? 0) + 1);
-  }
-  publishPullProgress(db, {
-    kind: "begin",
-    machines: [...pass.asking].filter(([, asks]) => asks > 0).map(([id]) => id),
+    pass.turns.set(id, turn);
+    if (!turn.followUp) pass.asking.set(id, (pass.asking.get(id) ?? 0) + 1);
+    return { id, turn, before };
   });
+  if (!options.followUp)
+    publishPullProgress(db, {
+      kind: "begin",
+      machines: [...pass.asking].filter(([, asks]) => asks > 0).map(([id]) => id),
+    });
   const asks = Promise.all(
-    again.map(async (environmentId) => {
+    turns.map(async ({ id: environmentId, turn, before }) => {
       let status: DirectPullStatus | undefined;
       try {
-        [status] = await pullDirectUnlocked(db, { ...options, environmentId }, linked.signal, assertActive, pass, true);
+        if (before?.followUp) await before.over;
+        [status] = await pullDirectUnlocked(db, { ...options, environmentId }, linked.signal, assertActive, pass, turn);
         return status ? [status] : [];
       } finally {
-        settleAsk(db, pass, environmentId, status);
+        settleAsk(db, pass, environmentId, turn, status);
       }
     }),
   ).then((lists) => lists.flat());
@@ -701,17 +740,16 @@ function oncePerPass(
   let reads = pass.reads.get(id);
   if (!reads) pass.reads.set(id, (reads = {}));
   const shared = reads[channel];
-  const again = () => {
-    const next = read();
-    reads[channel] = next;
-    const drop = () => {
-      if (reads[channel] === next) delete reads[channel];
-    };
-    next.then((result) => { if (result.error !== null) drop(); }, drop);
-    return next;
+  // Rejected means cancelled with the ask that started it, not with this one;
+  // of several asks waiting for it, one repeats it.
+  if (shared) return shared.catch(() => oncePerPass(pass, id, channel, read));
+  const next = read();
+  reads[channel] = next;
+  const drop = () => {
+    if (reads[channel] === next) delete reads[channel];
   };
-  // Rejected means cancelled with the ask that started it, not with this one.
-  return shared ? shared.catch(again) : again();
+  next.then((result) => { if (result.error !== null) drop(); }, drop);
+  return next;
 }
 
 /** One pass over the registered machines (or the continuation's pending
@@ -725,7 +763,7 @@ async function pullDirectUnlocked(
   assertActive: () => void,
   pass: OpenPass,
   /** Asking a machine of the open pass again: `askAgain` tracks progress. */
-  joining = false,
+  joining?: Turn,
 ): Promise<DirectPullStatus[]> {
   const now = options.now ?? Date.now;
   assertActive();
@@ -754,6 +792,8 @@ async function pullDirectUnlocked(
   const statuses = await Promise.all(
     machines.map((machine) => {
       const earlier = pass.last.get(machine.id);
+      const turn = joining ?? newTurn(options.followUp === true);
+      pass.turns.set(machine.id, turn);
       const recordOutcome = async (error: string | null, unreachable = false) => {
         await earlier;
         await persistDirectError(db, machine.id, error, assertActive, unreachable);
@@ -1297,14 +1337,16 @@ async function pullDirectUnlocked(
                 );
               });
               publishMirrorChange(db, "machines");
-              pass.answered.add(machine.id);
+              assertActive();
+              free(pass, machine.id, turn);
+              if (aged !== undefined) options.onAged?.(machine.id, aged);
               return { pulled, scanMs, hasMore: false, aged };
             }
             seenCursors.add(page.nextCursor!);
             cursor = page.nextCursor!;
           }
           return { pulled, scanMs, hasMore: true, aged: undefined };
-        })();
+        })().finally(turn.end);
         const [events, quotas, metrics] = await Promise.allSettled([
           eventTask,
           quotaTask,
@@ -1347,6 +1389,7 @@ async function pullDirectUnlocked(
           elapsedMs: now() - started,
         };
       } catch (err) {
+        turn.end();
         assertActive();
         const failure = describeFailure(err);
         await recordOutcome(failure.error, failure.state === "offline");
@@ -1358,7 +1401,7 @@ async function pullDirectUnlocked(
       return ask.then((status) => {
         // Each machine settles on its own clock; the UI shows progress without
         // waiting for the slowest (usually offline) machine.
-        settleAsk(db, pass, machine.id, status);
+        settleAsk(db, pass, machine.id, turn, status);
         return status;
       });
     }),
