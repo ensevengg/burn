@@ -56,9 +56,6 @@ export function SettingsScreen() {
       <SectionTitle>Appearance</SectionTitle>
       <Card>
         <Segmented options={THEME_OPTIONS} value={themeMode} onChange={setThemeMode} />
-        <Text style={[type.muted, { color: C.muted, marginTop: spacing.m, lineHeight: 18 }]}>
-          Graphite dark uses true black for OLED panels. System follows your phone.
-        </Text>
       </Card>
 
       <SectionTitle>Connection</SectionTitle>
