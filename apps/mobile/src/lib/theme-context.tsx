@@ -3,6 +3,7 @@ import { useColorScheme } from "react-native";
 import * as SQLite from "expo-sqlite";
 import { darkColors, lightColors, type ThemeColors } from "../theme";
 import { openDb, kvGet, kvSet } from "./db";
+import { setLaunchTheme } from "./launch";
 
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -25,7 +26,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     void (async () => {
       const db = await openDb();
       const saved = await kvGet(db, "theme_mode");
-      if (saved === "light" || saved === "dark" || saved === "system") setModeState(saved);
+      const known = saved === "light" || saved === "dark" ? saved : "system";
+      setModeState(known);
+      setLaunchTheme(known);
     })()
       // A database that will not open must still render: AppProvider owns
       // the error message, and it sits below this provider.
@@ -35,6 +38,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const setMode = (next: ThemeMode) => {
     setModeState(next);
+    setLaunchTheme(next);
     void openDb().then((db: SQLite.SQLiteDatabase) => kvSet(db, "theme_mode", next));
   };
 
