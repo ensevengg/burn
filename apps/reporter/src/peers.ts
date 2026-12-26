@@ -10,7 +10,7 @@
  * chooses a target. The default ports matter because Windows and its WSL
  * distros share one tailnet address under mirrored networking.
  */
-import { parseLivePing, type LivePeer } from "@burn/sync-api";
+import { parseLivePing, sameInstallation, type LivePeer } from "@burn/sync-api";
 import { spawnRunner } from "./tokscale.js";
 
 export interface PeerDeps {
@@ -107,14 +107,19 @@ export class PeerDirectory {
           if (!response.ok) return null;
           // Anything else listening on the port fails validation and is skipped.
           const ping = parseLivePing(await response.json());
-          return { url, slug: ping.slug, displayName: ping.displayName, osKind: ping.osKind };
+          return {
+            url, slug: ping.slug, displayName: ping.displayName, osKind: ping.osKind,
+            ...(ping.installId === undefined ? {} : { installId: ping.installId }),
+          };
         } catch {
           return null;
         }
       }),
     );
-    const bySlug = new Map<string, LivePeer>();
-    for (const peer of found) if (peer !== null && !bySlug.has(peer.slug)) bySlug.set(peer.slug, peer);
-    return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+    // Two machines may share a name; one machine may answer on two ports.
+    const peers: LivePeer[] = [];
+    for (const peer of found)
+      if (peer !== null && !peers.some((other) => sameInstallation(other, peer))) peers.push(peer);
+    return peers.sort((a, b) => a.slug.localeCompare(b.slug));
   }
 }

@@ -35,6 +35,9 @@ export interface LivePing {
   /** Contract version — bump on breaking shape changes. */
   protocol: 1;
   slug: string;
+  /** Permanent id of this installation (ADR 0007); absent from reporters that
+   * predate it. Compare with sameInstallation, never by slug alone. */
+  installId?: string;
   displayName: string;
   hostGroup: string | null;
   osKind: OsKind;
@@ -80,6 +83,7 @@ export const PEER_DISCOVERY_CAPABILITY = "peer-discovery";
 export interface LivePeer {
   url: string;
   slug: string;
+  installId?: string;
   displayName: string;
   osKind: OsKind;
 }
@@ -497,6 +501,7 @@ export function parseLivePing(raw: unknown): LivePing {
       : { eventCount: integer(p.eventCount, "eventCount") }),
     protocol: 1,
     slug: identity(p.slug, "slug"),
+    ...(p.installId === undefined ? {} : { installId: identity(p.installId, "installId") }),
     displayName: identity(p.displayName, "displayName"),
     hostGroup: orNullString(p.hostGroup),
     osKind: choice(p.osKind, ["windows", "wsl", "linux", "macos"], "osKind"),
@@ -544,6 +549,7 @@ export function parseLivePeersPage(raw: unknown): LivePeersPage {
       return {
         url,
         slug: identity(peer.slug, `peers[${index}].slug`),
+        ...(peer.installId === undefined ? {} : { installId: identity(peer.installId, `peers[${index}].installId`) }),
         displayName: identity(peer.displayName, `peers[${index}].displayName`),
         osKind: choice(peer.osKind, ["windows", "wsl", "linux", "macos"], `peers[${index}].osKind`),
       };

@@ -5,6 +5,7 @@
  */
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   writeFileSync,
@@ -186,6 +187,48 @@ export function saveConfig(config: BurnConfig): void {
   mkdirSync(configDir(), { recursive: true });
   atomicJson(configPath(), configSchema.parse(config));
   removeLegacySetup();
+}
+
+export const installIdPath = (): string => join(configDir(), "install-id");
+
+/**
+ * This installation's permanent id, created on first use (ADR 0007). It has
+ * its own file so that `init` and older reporter versions, which rewrite
+ * config.json, cannot drop it. Created whole and never replaced, so the
+ * daemon and a command started beside it agree on one id. Null when it can be
+ * neither read nor saved: an id that changed at every start would make the
+ * phone see a new machine each time.
+ */
+export function installId(): string | null {
+  const path = installIdPath();
+  const saved = readInstallId(path);
+  if (saved !== null) return saved;
+  // A file that holds no id (say, a disk that filled up) is left alone.
+  if (existsSync(path)) return null;
+  const temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(temporary, crypto.randomUUID() + "\n", { mode: 0o600 });
+    try {
+      linkSync(temporary, path); // fails if another process was first
+    } catch {
+      if (!existsSync(path)) renameSync(temporary, path); // no hard links here
+    }
+  } catch {
+    /* read-only config: go without */
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
+  return readInstallId(path);
+}
+
+function readInstallId(path: string): string | null {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    return /^[0-9a-f-]{36}$/.test(text) ? text : null;
+  } catch {
+    return null;
+  }
 }
 
 function removeLegacySetup(): void {

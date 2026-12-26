@@ -25,8 +25,12 @@ import type { CostSource } from "./types";
  * trailing its account's newest reading by over an hour. Accounts without an
  * id (NO_QUOTA_ACCOUNT) are told apart by plan for that comparison.
  *
- * environments and direct_machines: natural key = slug. WSL and Windows use
- * distinct slugs and may share a host_group.
+ * environments and direct_machines: one row per installation, recognized by
+ * install_id (ADR 0007) and, for reporters without one, by the slug they
+ * report. The row's own slug is fixed when it is added, since event ids are
+ * derived from it: normally the reported slug, with -2, -3… when another
+ * installation already holds that. reported_slug keeps up with a rename. WSL
+ * and Windows are separate installations and may share a host_group.
  */
 
 export function eventIdentityDescription(): string {
@@ -248,6 +252,15 @@ function sha256HexAnyText(input: string): string {
 export function liveEventId(environmentSlug: string, client: string, dedupKey: string): string {
   const normalizedClient = client.length > 0 ? client : "unknown";
   return sha256HexUtf8(`${environmentSlug}|${normalizedClient}|${dedupKey}`);
+}
+
+/** Whether two reports come from one installation: by permanent id when both
+ * carry one, else by slug, as before ids existed. */
+export function sameInstallation(
+  a: { slug: string; installId?: string | null },
+  b: { slug: string; installId?: string | null },
+): boolean {
+  return a.installId && b.installId ? a.installId === b.installId : a.slug === b.slug;
 }
 
 /** Account key of a provider that reports no account id. Different accounts

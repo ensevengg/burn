@@ -23,7 +23,7 @@ import {
 import { ControlError, PowerModeController } from "./power-mode.js";
 import { PeerDirectory, PROBE_HEADER, PROBE_HEADERS } from "./peers.js";
 import { pairingLink, renderQr } from "./pair.js";
-import { configPath, loadOrInitConfig, reporterPort, type BurnConfig } from "./config.js";
+import { configPath, installId, loadOrInitConfig, reporterPort, type BurnConfig } from "./config.js";
 import {
   fetchUsage,
   prepareTokscale,
@@ -45,6 +45,8 @@ export interface LiveDeps {
   powerMode?: PowerModeController;
   /** Present on a listening server: answers /live/peers and is advertised. */
   peers?: PeerDirectory;
+  /** Permanent id of this installation, sent in /ping (ADR 0007). */
+  installId?: string | null;
 }
 
 export interface LiveServerHandle {
@@ -252,6 +254,7 @@ export function createLiveFetch(
         : null,
       eventCount: snapshots.peek()?.events.length ?? 0,
       slug: deps.config.environmentSlug,
+      ...(deps.installId ? { installId: deps.installId } : {}),
       displayName: deps.config.environmentName,
       hostGroup: deps.config.hostGroup,
       osKind: deps.config.osKind,
@@ -658,6 +661,7 @@ export async function runServe(args: Map<string, string>): Promise<void> {
   options.port = reporterPort(config, args.get("port"));
   const live = await superviseLiveServer(config, {
     ...options,
+    deps: { installId: installId() },
     onBound: (bound, tailnet) => {
       if (tailnet) {
         console.log(`[serve] ${config.environmentSlug} at ${bound.url}`);
