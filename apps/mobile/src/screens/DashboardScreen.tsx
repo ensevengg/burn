@@ -495,9 +495,10 @@ function Limits() {
   if (quotas.data === undefined) return null;
   return (
     <>
-      <SectionTitle trailing={checkingMachines ? "checking…" : "most urgent first"}>Limits</SectionTitle>
+      {/* A blank trailing keeps the row's height, so "checking…" never shifts the cards. */}
+      <SectionTitle trailing={checkingMachines ? "checking…" : " "}>Limits</SectionTitle>
       {subscriptions.length === 0 ? (
-        <Empty message="No limits yet. They arrive with the next pull from a connected machine." />
+        <Empty message="No limits yet." />
       ) : (
         subscriptions.map((sub) => {
           const stale = now - Date.parse(sub.fetchedAt) > STALE_QUOTA_MS;
