@@ -138,8 +138,9 @@ async function nvidiaGpu(sysfs: string | null, smi: (args: string[]) => Promise<
   }
 }
 
-const GPU_READS = 10;
-const GPU_READ_GAP_MS = 80;
+// Together about as long as the CPU reading takes, so a sample is no slower.
+const GPU_READS = 24;
+const GPU_READ_GAP_MS = 5;
 
 /** The kernel's figure is one instant, not an average: an idle integrated GPU
  * reads anything from 0 to 100. Average several reads per card. */

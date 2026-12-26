@@ -101,7 +101,7 @@ describe("sleeping NVIDIA GPUs", () => {
 
   test("a momentary spike of the integrated GPU is averaged out", async () => {
     const files = { ...status(A, "suspended"), ...integrated, "class/drm/card2/device/gpu_busy_percent": "100\n" };
-    expect((await sample(files, { busy: [0, 0, 0, 0, 0, 0, 0, 0, 0] })).gpu).toEqual([10, 51]);
+    expect((await sample(files, { busy: [0] })).gpu).toEqual([4.2, 51]);
   });
 
   test.each(["active", "resuming", "unsupported", "error", ""])("status '%s' is queried exactly as before", async (value) => {
