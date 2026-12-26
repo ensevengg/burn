@@ -184,6 +184,7 @@ describe("direct mode registry", () => {
     expect(added).toEqual({
       id: directEnvId("win"),
       slug: "win",
+      installId: null,
       displayName: "Win",
     });
     const machines = await listDirectMachines(fx.db);
@@ -1395,7 +1396,7 @@ test("re-adding a cached machine after a pin change still forces reconciliation"
     version = "4.21.0";
     clock += 60_000;
     // A new endpoint for the same machine stores the new pin at registration.
-    await addDirectMachine(fx.db, "http://win.tailnet", { apiFor: () => api, now: () => clock });
+    await addDirectMachine(fx.db, "http://win.tailnet", { apiFor: () => api, now: () => clock, as: "direct-win" });
     await pullDirectFromMachines(fx.db, { apiFor: () => api, now: () => clock });
     expect(sinces).toEqual([0, 0]);
     expect(await fx.db.getAllAsync("select parser_version from usage_events")).toEqual([
@@ -1530,7 +1531,7 @@ test("a reconciliation that finishes after a re-registration keeps the newer pin
     await addDirectMachine(fx.db, "http://win", { apiFor, now: () => clock });
     await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
     clock += 60_000;
-    reRegister = () => addDirectMachine(fx.db, "http://win.next", { apiFor, now: () => clock });
+    reRegister = () => addDirectMachine(fx.db, "http://win.next", { apiFor, now: () => clock, as: "direct-win" });
     await pullDirectFromMachines(fx.db, { apiFor, now: () => clock, full: true });
     expect(
       await fx.db.getFirstAsync("select value from kv where key = 'direct_reparse_direct-win'"),

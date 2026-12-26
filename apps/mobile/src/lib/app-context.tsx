@@ -9,7 +9,7 @@ import { getMode, getReportingTimezone, setReportingTimezone, type AppMode } fro
 import { seedDemoData } from "./sync";
 import {
   pullDirectFromMachines, followUpDirectPull, cancelDirectPull, addDirectMachine, discoverPeerMachines,
-  removeDirectMachine, type DirectPullStatus, type DirectPullOptions, type DiscoveredMachine,
+  removeDirectMachine, type DirectPullStatus, type DirectPullOptions, type DiscoveredMachine, type AddedMachine,
 } from "./direct";
 import { removeEnvironmentLocal } from "../data/repository";
 import {
@@ -31,7 +31,8 @@ interface AppState {
   reportingTimezone: string;
   enterDemo: () => Promise<void>;
   connectDirect: () => Promise<void>;
-  addDirectMachine: (url: string) => Promise<{ slug: string; displayName: string }>;
+  /** `as` answers a SameNameError: a known machine's id, or "new". */
+  addDirectMachine: (url: string, as?: string) => Promise<AddedMachine>;
   /** Unregistered reporters the registered machines can see on the tailnet,
    * reported as each machine answers; resolves when all have. */
   discoverMachines: (onFound: (machines: DiscoveredMachine[]) => void) => Promise<DiscoveredMachine[]>;
@@ -256,10 +257,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setMode("direct");
         invalidate();
       },
-      async addDirectMachine(url) {
+      async addDirectMachine(url, as) {
         if (!db) throw new Error("App not started");
         const epoch = lifecycle.current;
-        const added = await addDirectMachine(db, url);
+        const added = await addDirectMachine(db, url, as === undefined ? {} : { as });
         if (epoch !== lifecycle.current) throw new Error("add machine cancelled");
         invalidate();
         void pull({ environmentId: added.id });

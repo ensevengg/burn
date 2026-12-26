@@ -1,5 +1,7 @@
+import { sameInstallation } from "@burn/sync-api";
 import type { DiscoveredMachine } from "./direct";
 
+type Identity = Parameters<typeof sameInstallation>[0];
 type Discover = (onFound: (machines: DiscoveredMachine[]) => void) => Promise<unknown>;
 
 /** The add sheet's list of other machines on the tailnet. Rows appear as each
@@ -8,7 +10,7 @@ type Discover = (onFound: (machines: DiscoveredMachine[]) => void) => Promise<un
  * the bottom and grows upwards, so rows already shown stay under the finger. */
 export class PeerSearch {
   private found: DiscoveredMachine[] = [];
-  private readonly added = new Set<string>();
+  private readonly added: Identity[] = [];
   private run = 0;
   private looking = false;
   private closed = false;
@@ -26,7 +28,7 @@ export class PeerSearch {
       // An overtaken search still adds what it finds: it is just as true.
       await this.discover((machines) => {
         const fresh = machines.filter(
-          ({ slug }) => !this.added.has(slug) && !this.found.some((other) => other.slug === slug),
+          (machine) => ![...this.added, ...this.found].some((other) => sameInstallation(other, machine)),
         );
         if (fresh.length === 0) return;
         this.found = [...fresh, ...this.found];
@@ -41,9 +43,9 @@ export class PeerSearch {
   }
 
   /** This machine is registered now: drop its row, whoever still lists it. */
-  registered(slug: string): void {
-    this.added.add(slug);
-    this.found = this.found.filter((machine) => machine.slug !== slug);
+  registered(added: Identity): void {
+    this.added.push(added);
+    this.found = this.found.filter((machine) => !sameInstallation(machine, added));
   }
 
   close(): void {
