@@ -51,8 +51,7 @@ export function SetupScreen() {
         <FadeIn delay={80}>
           <Text style={[type.display, { color: C.text, marginTop: spacing.xl, fontSize: 52 }]}>burn</Text>
           <Text style={[type.body, { color: C.muted, marginTop: spacing.s, lineHeight: 21 }]}>
-            Token burn for your AI coding agents — tokens, cache hits, spend and limits across every machine. Read
-            over Tailscale, kept on this phone.
+            Tokens, spend and limits for your AI coding agents.
           </Text>
         </FadeIn>
         <View style={{ flex: 1, minHeight: 48 }} />
@@ -79,9 +78,6 @@ export function SetupScreen() {
             />
           )}
           {error !== null && <Text style={{ color: C.err, textAlign: "center" }}>{error}</Text>}
-          <Text style={[type.muted, { color: C.faint, textAlign: "center", marginTop: spacing.s }]}>
-            No accounts, no servers, no telemetry. Add machines by URL afterwards.
-          </Text>
         </FadeIn>
       </ScrollView>
     </SafeAreaView>
