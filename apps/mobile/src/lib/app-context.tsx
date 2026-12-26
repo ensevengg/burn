@@ -30,8 +30,9 @@ interface AppState {
   enterDemo: () => Promise<void>;
   connectDirect: () => Promise<void>;
   addDirectMachine: (url: string) => Promise<{ slug: string; displayName: string }>;
-  /** Unregistered reporters the registered machines can see on the tailnet. */
-  discoverMachines: () => Promise<DiscoveredMachine[]>;
+  /** Unregistered reporters the registered machines can see on the tailnet,
+   * reported as each machine answers; resolves when all have. */
+  discoverMachines: (onFound: (machines: DiscoveredMachine[]) => void) => Promise<DiscoveredMachine[]>;
   disconnect: () => Promise<void>;
   sync: () => Promise<void>;
   requestSync: (environmentId: string | null) => Promise<void>;
@@ -264,8 +265,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         void pull({ environmentId: added.id });
         return added;
       },
-      async discoverMachines() {
-        return db && mode === "direct" ? discoverPeerMachines(db) : [];
+      async discoverMachines(onFound) {
+        return db && mode === "direct" ? discoverPeerMachines(db, { onFound }) : [];
       },
       disconnect: clearData,
       clearData,
