@@ -54,6 +54,12 @@ export async function tailscalePeers(
   return [];
 }
 
+/** Sent by reporters checking /ping themselves (peer discovery, the listener's
+ * self-check, `pair`), so only a phone's ping counts as someone asking for
+ * usage. Reporters from before it count as a phone, which costs scans only. */
+export const PROBE_HEADER = "x-burn-probe";
+export const PROBE_HEADERS = { [PROBE_HEADER]: "1" };
+
 const MAX_PEERS = 64;
 const CACHE_MS = 60_000;
 
@@ -92,7 +98,7 @@ export class PeerDirectory {
       targets.map(async (url): Promise<LivePeer | null> => {
         try {
           const response = await fetchImpl(`${url}/ping`, {
-            headers: { accept: "application/json" },
+            headers: { accept: "application/json", ...PROBE_HEADERS },
             // A peer answers /ping itself; a redirect would send this machine
             // to an address Tailscale never listed.
             redirect: "manual",

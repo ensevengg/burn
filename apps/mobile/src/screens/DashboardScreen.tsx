@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, StyleSheet, Text, View } from "react-native";
 import { useGranularityMaxQuery, useQuotasQuery, useWindowOverviewQuery } from "../data/queries";
-import { eventTokens, type QuotaCard, type WindowOverview } from "../data/repository";
+import { eventTokens, rankClients, type QuotaCard, type WindowOverview } from "../data/repository";
 import {
   bucketTitle,
   formatCost,
@@ -137,18 +137,18 @@ function UsageHero({
   const { C } = useTheme();
   const { reportingTimezone } = useApp();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
   // The peak scans all history; start it only once the window has painted
   // so first paint never queues behind it.
   const overviewData = overview.data !== undefined && !overview.isPlaceholderData ? overview.data : undefined;
-  const peak = useGranularityMaxQuery(range.granularity, metric, overviewData !== undefined && range.days !== null);
+  const peak = useGranularityMaxQuery(range.granularity, overviewData !== undefined && range.days !== null);
   const [scrub, setScrub] = useState<number | null>(null);
 
   // Placeholder rows belong to the previous selection: keep showing the last
   // consistent snapshot, dimmed, until the new window lands. The ceiling
   // starts from the window's own peak and morphs to the historical one; a
   // placeholder peak from another granularity is never used.
-  const peakData = peak.data !== undefined && !peak.isPlaceholderData ? peak.data : undefined;
+  const peakData = peak.data !== undefined && !peak.isPlaceholderData ? peak.data[metric] : undefined;
   const fresh = useMemo(
     () => (overviewData === undefined ? null : buildSnapshot(overviewData, metric, rangeId, reportingTimezone, peakData)),
     [overviewData, peakData, metric, rangeId, reportingTimezone],
@@ -328,8 +328,9 @@ function DeltaTag({ delta, format }: { delta: Delta | null; format: (n: number) 
 const AgentShares = memo(function AgentShares({ metric, rangeId }: { metric: Metric; rangeId: UsageRangeId }) {
   const { C } = useTheme();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
-  const clients = overview.data?.byClient ?? [];
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
+  const byClient = overview.data?.byClient;
+  const clients = useMemo(() => rankClients(byClient ?? [], metric), [byClient, metric]);
   // Hold the section's space on first load so Limits doesn't paint here and get pushed down.
   if (overview.data === undefined) return <SectionSkeleton title="Agents" height={164} corner={radius.m} />;
   if (clients.length === 0) return null;
@@ -378,7 +379,7 @@ const AgentShares = memo(function AgentShares({ metric, rangeId }: { metric: Met
 const TokenBreakdown = memo(function TokenBreakdown({ metric, rangeId }: { metric: Metric; rangeId: UsageRangeId }) {
   const { C } = useTheme();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
   const totals = overview.data?.totals;
   if (totals === undefined) return <SectionSkeleton title="Tokens" height={110} corner={radius.l} />;
   const savings = overview.data?.cacheSavings ?? null;

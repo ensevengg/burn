@@ -8,15 +8,15 @@ import { openDb, resetDb, kvSet, type SQLiteDatabase } from "./db";
 import { getMode, getReportingTimezone, setReportingTimezone, type AppMode } from "./settings";
 import { seedDemoData } from "./sync";
 import {
-  pullDirectFromMachines, cancelDirectPull, addDirectMachine, discoverPeerMachines,
+  pullDirectFromMachines, followUpDirectPull, cancelDirectPull, addDirectMachine, discoverPeerMachines,
   removeDirectMachine, type DirectPullStatus, type DirectPullOptions, type DiscoveredMachine,
 } from "./direct";
 import { removeEnvironmentLocal } from "../data/repository";
 import {
-  advanceSyncGeneration, coalesce, subscribeMirrorChanges, subscribePullProgress, type MirrorChange,
+  advanceSyncGeneration, mirrorRefetcher, subscribeMirrorChanges, subscribePullProgress, type MirrorChange,
 } from "./sync-state";
 
-const EVENT_REFETCH_MS = 900;
+const REFETCH_WINDOW_MS = 900;
 /** Pause between passes of a multi-pass backfill: long enough for a queued
  * refresh or tap to get in, short enough not to be most of the wait. */
 const BACKFILL_PAUSE_MS = 50;
@@ -25,13 +25,16 @@ const QUOTA_FOLLOW_UP_MS = 4_000;
 
 interface AppState {
   db: SQLiteDatabase | null;
+  /** The database opened (or failed to), so `mode` is the saved one. */
+  ready: boolean;
   mode: AppMode;
   reportingTimezone: string;
   enterDemo: () => Promise<void>;
   connectDirect: () => Promise<void>;
   addDirectMachine: (url: string) => Promise<{ slug: string; displayName: string }>;
-  /** Unregistered reporters the registered machines can see on the tailnet. */
-  discoverMachines: () => Promise<DiscoveredMachine[]>;
+  /** Unregistered reporters the registered machines can see on the tailnet,
+   * reported as each machine answers; resolves when all have. */
+  discoverMachines: (onFound: (machines: DiscoveredMachine[]) => void) => Promise<DiscoveredMachine[]>;
   disconnect: () => Promise<void>;
   sync: () => Promise<void>;
   requestSync: (environmentId: string | null) => Promise<void>;
@@ -65,6 +68,7 @@ const SyncStatusContext = createContext<SyncStatus | null>(null);
 export function AppProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [db, setDb] = useState<SQLiteDatabase | null>(null);
+  const [ready, setReady] = useState(false);
   const [mode, setMode] = useState<AppMode>("unconfigured");
   const [reportingTimezone, setTzState] = useState("Asia/Kolkata");
   const [pairing, setPairing] = useState<string | null>(null);
@@ -77,6 +81,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const refreshCount = useRef(0);
   const backfillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const continueSync = useRef<() => Promise<void>>(async () => {});
+  const followUp = useRef<(environmentId: string, after: number) => Promise<void>>(async () => {});
   const patchStatus = useCallback((patch: Partial<SyncStatus>) => {
     setStatus((current) => ({ ...current, ...patch }));
   }, []);
@@ -108,30 +113,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setDb(opened);
       setTzState(tz);
       setMode(currentMode);
+      setReady(true);
     })().catch((err: Error) => {
-      if (active) patchStatus({ syncError: err.message });
+      if (!active) return;
+      patchStatus({ syncError: err.message });
+      setReady(true);
     });
     return () => { active = false; };
   }, [patchStatus]);
 
   useEffect(() => {
-    const invalidate = (kind: MirrorChange) => void queryClient.invalidateQueries({
-      predicate: (query) => kind === "events"
-        ? query.queryKey[0] !== "quotas" && query.queryKey[0] !== "machines" && query.queryKey[0] !== "systems"
-        : query.queryKey[0] === kind || (kind === "machines" && query.queryKey[0] === "systems"),
-    });
-    // A backfill commits a page every few hundred milliseconds, and every
-    // event screen re-reads its whole window per invalidation. The first
-    // change shows at once; the rest arrive together, at most once a window.
-    const eventRefetch = coalesce(() => invalidate("events"), EVENT_REFETCH_MS);
+    const refetcher = mirrorRefetcher((family) => void queryClient.invalidateQueries({
+      predicate: ({ queryKey: [key] }) => family === "events"
+        ? key !== "quotas" && key !== "machines" && key !== "systems"
+        : key === family,
+    }), REFETCH_WINDOW_MS);
     const unsubscribe = subscribeMirrorChanges((changedDb, kind) => {
-      if (changedDb !== db) return;
-      if (kind === "events") eventRefetch.request();
-      else invalidate(kind);
+      if (changedDb === db) refetcher.changed(kind);
     });
     return () => {
       unsubscribe();
-      eventRefetch.cancel();
+      refetcher.flush();
     };
   }, [db, queryClient]);
 
@@ -152,8 +154,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!db || mode !== "direct") return;
     const epoch = lifecycle.current;
     try {
-      const statuses = await pullDirectFromMachines(db, { quotaFollowUpMs: QUOTA_FOLLOW_UP_MS, ...options });
-      if (epoch !== lifecycle.current) return;
+      const statuses = options.followUp && options.environmentId
+        ? await followUpDirectPull(db, options.environmentId, {
+            ...(options.after === undefined ? {} : { after: options.after }),
+            active: () => NativeAppState.currentState === "active",
+          })
+        : await pullDirectFromMachines(db, {
+            quotaFollowUpMs: QUOTA_FOLLOW_UP_MS,
+            acceptAged: true,
+            onAged: (environmentId, aged) => void followUp.current(environmentId, aged),
+            ...options,
+          });
+      if (epoch !== lifecycle.current || (options.followUp && statuses.length === 0)) return;
       if (statuses.some((s) => s.hasMore) && NativeAppState.currentState === "active") {
         if (backfillTimer.current) clearTimeout(backfillTimer.current);
         backfillTimer.current = setTimeout(() => {
@@ -184,6 +196,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [db, mode, patchStatus]);
   const sync = useCallback(() => pull(), [pull]);
   continueSync.current = () => pull({ continuation: true });
+  followUp.current = (environmentId, after) => pull({ environmentId, followUp: true, after });
 
   useEffect(() => {
     if (mode !== "direct") return;
@@ -224,7 +237,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       invalidate();
     };
     return {
-      db, mode, reportingTimezone, sync, pairing, setPairing,
+      db, ready, mode, reportingTimezone, sync, pairing, setPairing,
       async enterDemo() {
         if (!db) return;
         await prepareReset();
@@ -252,8 +265,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         void pull({ environmentId: added.id });
         return added;
       },
-      async discoverMachines() {
-        return db && mode === "direct" ? discoverPeerMachines(db) : [];
+      async discoverMachines(onFound) {
+        return db && mode === "direct" ? discoverPeerMachines(db, { onFound }) : [];
       },
       disconnect: clearData,
       clearData,
@@ -287,7 +300,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         invalidate();
       },
     };
-  }, [db, mode, reportingTimezone, pairing, sync, stop, cancelActive, pull, refresh, queryClient, patchStatus]);
+  }, [db, ready, mode, reportingTimezone, pairing, sync, stop, cancelActive, pull, refresh, queryClient, patchStatus]);
 
   return <AppContext.Provider value={value}>
     <SyncStatusContext.Provider value={status}>{children}</SyncStatusContext.Provider>
