@@ -7,6 +7,7 @@ import { MachineSnapshots, QuotaSnapshots, snapshotDayDigests, snapshotsFor } fr
  * snapshots, read-only. The phone owns incremental cursors and history
  * storage. The one write is the opt-in power-mode control (ADR 0004). */
 import {
+  AGED_HEADER,
   CONTROL_HEADER,
   CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
@@ -19,11 +20,12 @@ import {
   type MachineQuotaInput,
 } from "@burn/sync-api";
 import { ControlError, PowerModeController } from "./power-mode.js";
-import { PeerDirectory } from "./peers.js";
+import { PeerDirectory, PROBE_HEADER, PROBE_HEADERS } from "./peers.js";
 import { pairingLink, renderQr } from "./pair.js";
 import { configPath, loadOrInitConfig, reporterPort, type BurnConfig } from "./config.js";
 import {
   fetchUsage,
+  prepareTokscale,
   spawnRunner,
   TokscaleError,
   tokscaleQuotaInputs,
@@ -36,6 +38,8 @@ export interface LiveDeps {
   now?: () => number;
   exporterScan?: (sinceMs: number) => Promise<string>;
   exporterCheck?: () => Promise<string | null>;
+  /** Replaces the store the two above would build. */
+  snapshots?: MachineSnapshots;
   usage?: (pin: string) => Promise<unknown>;
   powerMode?: PowerModeController;
   /** Present on a listening server: answers /live/peers and is advertised. */
@@ -105,6 +109,12 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+/** The `after` of an events or digests request; NaN when malformed. */
+function afterParam(url: URL): number | undefined {
+  const raw = url.searchParams.get("after");
+  return raw === null ? undefined : /^\d{1,15}$/.test(raw) ? Number(raw) : NaN;
+}
+
 function errorText(err: unknown): string {
   if (err instanceof TokscaleError) return err.message;
   return (err as Error).message ?? String(err);
@@ -164,13 +174,14 @@ export function createLiveFetch(
   const shared = snapshotsFor(deps.config);
   const metrics = deps.metrics ?? new SystemMetricHistory(undefined, now);
   const snapshots =
-    deps.exporterScan || deps.exporterCheck || deps.now
+    deps.snapshots ??
+    (deps.exporterScan || deps.exporterCheck || deps.now
       ? new MachineSnapshots(deps.config.tokscalePin, {
           now,
           ...(deps.exporterScan ? { scan: deps.exporterScan } : {}),
           ...(deps.exporterCheck ? { check: deps.exporterCheck } : {}),
         })
-      : shared.events;
+      : shared.events);
   const quotas =
     deps.usage || deps.now
       ? new QuotaSnapshots(
@@ -223,7 +234,7 @@ export function createLiveFetch(
     });
   };
 
-  const pingPayload = async () => {
+  const pingPayload = async (receivedAt: number) => {
     const controls = control !== null && (await control.supported()) ? [POWER_MODE_CAPABILITY] : [];
     return {
       protocol: 1 as const,
@@ -249,7 +260,7 @@ export function createLiveFetch(
       exportSchema: EVENT_EXPORT_SCHEMA,
       reportingTimezone: deps.config.reportingTimezone,
       sinceMs: 0,
-      serverNowMs: now(),
+      serverNowMs: receivedAt,
     };
   };
 
@@ -258,8 +269,13 @@ export function createLiveFetch(
     if (path === POWER_MODE_PATH) return powerModeRoute(req, control);
     if (req.method !== "GET") return jsonResponse({ error: "GET only" }, 405);
     switch (path) {
-      case "/ping":
-        return jsonResponse(await pingPayload());
+      case "/ping": {
+        // Read before the scan this ping may start, which then counts as
+        // later than the pull (`after`).
+        const receivedAt = now();
+        if (!req.headers.has(PROBE_HEADER)) snapshots.wake();
+        return jsonResponse(await pingPayload(receivedAt));
+      }
       case "/live/events": {
         try {
           const url = new URL(req.url);
@@ -295,9 +311,15 @@ export function createLiveFetch(
           if (orderParam !== null && orderParam !== "asc" && orderParam !== "desc")
             return jsonResponse({ error: "invalid page order" }, 400);
           const newestFirst = (cursorOrder ?? orderParam) === "desc";
+          const force = url.searchParams.get("force") === "1";
+          const acceptAged = url.searchParams.get("aged") === "ok";
+          const after = afterParam(url);
+          if (Number.isNaN(after)) return jsonResponse({ error: "invalid after timestamp" }, 400);
+          const aged = !parts && !force && acceptAged ? snapshots.aged(after) : null;
           const snapshot = parts
             ? snapshots.pageSnapshot(parts[0]!)
-            : await snapshots.get(url.searchParams.get("force") === "1");
+            : (aged ??
+              (await (after === undefined || force ? snapshots.get(force) : snapshots.since(after))));
           if (!snapshot)
             return jsonResponse(
               { error: "snapshot expired; restart the window" },
@@ -308,6 +330,7 @@ export function createLiveFetch(
             "x-generated-at": snapshot.generatedAt,
             "x-scan-started-at-ms": String(snapshot.startedAtMs),
             "x-burn-slug": deps.config.environmentSlug,
+            ...(aged ? { [AGED_HEADER]: "1" } : {}),
           };
           if (
             !cursor &&
@@ -399,13 +422,17 @@ export function createLiveFetch(
       }
       case "/live/digests": {
         try {
-          const snapshot = await snapshots.get();
+          const url = new URL(req.url);
+          const after = afterParam(url);
+          if (Number.isNaN(after)) return jsonResponse({ error: "invalid after timestamp" }, 400);
+          const aged = url.searchParams.get("aged") === "ok" ? snapshots.aged(after) : null;
+          const snapshot = aged ?? (await (after === undefined ? snapshots.get() : snapshots.since(after)));
           return respond(req, {
             snapshotId: snapshot.id,
             contentHash: snapshot.contentHash,
             generatedAt: snapshot.generatedAt,
             days: snapshotDayDigests(snapshot),
-          });
+          }, undefined, aged ? { [AGED_HEADER]: "1" } : {});
         } catch (err) {
           return jsonResponse(
             { error: errorText(err) },
@@ -523,6 +550,10 @@ export async function superviseLiveServer(
     deps?: Omit<LiveDeps, "config">;
     detect?: () => Promise<string | null>;
     pollMs?: number;
+    /** Address on Tailscale's own interface; injectable for tests. Only a hint
+     * to run `detect` now: the address bound always comes from `detect`. */
+    glance?: () => string | null;
+    glanceMs?: number;
     onBound?: (live: LiveServerHandle, tailnet: boolean) => void;
     /** Whether the listener still answers; injectable for tests. */
     selfCheck?: (url: string) => Promise<boolean>;
@@ -533,7 +564,7 @@ export async function superviseLiveServer(
   const detect = options.detect ?? tailscaleIp;
   const start = options.start ?? startLiveServer;
   const selfCheck = options.selfCheck ?? ((url: string) =>
-    fetch(`${url}/ping`, { signal: AbortSignal.timeout(5_000) }).then((res) => res.ok, () => false));
+    fetch(`${url}/ping`, { headers: PROBE_HEADERS, signal: AbortSignal.timeout(5_000) }).then((res) => res.ok, () => false));
   let failedChecks = 0;
   // One history across rebinds: the phone's 24-hour health view survives.
   const deps = { ...options.deps, metrics: options.deps?.metrics ?? new SystemMetricHistory() };
@@ -552,7 +583,7 @@ export async function superviseLiveServer(
   // adapter was not back yet): nothing is listening, so the next tick binds
   // again at once instead of waiting out two more failed self-checks.
   let down = false;
-  const watcher = setInterval(() => {
+  const look = () => {
     if (busy) return;
     busy = true;
     void (async () => {
@@ -577,16 +608,32 @@ export async function superviseLiveServer(
       if (!rebind) live.stop();
       live = next;
       down = false;
+      clearInterval(glancer);
       options.onBound?.(live, true);
     })()
       .catch((err) => console.warn(`[serve] could not move to the tailnet address: ${errorText(err)}`))
       .finally(() => (busy = false));
-  }, options.pollMs ?? 10_000);
+  };
+  const watcher = setInterval(look, options.pollMs ?? 10_000);
+  // Waiting on loopback, notice Tailscale's interface within a second instead
+  // of at the next poll. Reading the interfaces is cheap, unlike the CLI.
+  const glance = options.glance ?? tailnetAddress;
+  let glimpsed: string | null = null;
+  const glancer = setInterval(() => {
+    if (busy) return;
+    const seen = glance();
+    // Once per address: if the CLI disagrees or the bind fails, the poll
+    // carries on as before.
+    if (seen !== null && seen !== glimpsed) look();
+    glimpsed = seen;
+  }, options.glanceMs ?? 1_000);
+  if (first !== null) clearInterval(glancer);
   return {
     current: () => live,
     stop: () => {
       stopped = true;
       clearInterval(watcher);
+      clearInterval(glancer);
       live.stop();
     },
   };
@@ -623,6 +670,7 @@ export async function runServe(args: Map<string, string>): Promise<void> {
       }
     },
   });
+  prepareTokscale(config.tokscalePin);
   await new Promise<void>((resolve) => {
     const shutdown = () => {
       process.removeListener("SIGINT", shutdown);
