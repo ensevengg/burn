@@ -129,11 +129,7 @@ export function SettingsScreen() {
           <Text style={[type.mono, { color: C.faint }]}>{`schema v${SYNC_SCHEMA_VERSION} · tokscale ${TOKSCALE_PIN}`}</Text>
         </View>
         <Text style={[type.muted, { color: C.muted, marginTop: 10, lineHeight: 18 }]}>
-          burn wraps tokscale (MIT, by junhoyeo) to parse 50+ AI coding agents, priced with LiteLLM data. Your machines
-          run the burn-report reporter; this app reads them over your tailnet. No burn servers, accounts or telemetry.
-        </Text>
-        <Text style={[type.muted, { color: C.faint, marginTop: 8, lineHeight: 18 }]}>
-          Open source under MIT. AGENTS.md documents every architectural decision (D1–D12).
+          Built on tokscale (MIT, by junhoyeo). Prices from LiteLLM.
         </Text>
       </Card>
     </Screen>
