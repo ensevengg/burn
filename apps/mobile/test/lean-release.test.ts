@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import withLeanRelease from "../plugins/with-lean-release";
 
 type Item = { type: string; key?: string; value?: string };
@@ -9,6 +11,7 @@ const mods = (): Mods => {
   const config = withLeanRelease({ name: "burn", slug: "burn" }) as unknown as { mods: { android: Mods } };
   return config.mods.android;
 };
+const camera = dirname(require.resolve("expo-camera/package.json"));
 
 test("release builds shrink, whatever the template sets", async () => {
   const { modResults } = await mods().gradleProperties({
@@ -31,4 +34,13 @@ test("the Gradle block is added once", async () => {
   expect(contents).toContain("lean-release.pro");
   const twice = await mods().appBuildGradle({ modRequest: {}, modResults: { language: "groovy", contents } });
   expect(twice.modResults.contents).toBe(contents);
+});
+
+// A failure here means expo-camera changed what the substitution relies on:
+// recheck its version and that Machines → + → Scan QR code still opens.
+test("expo-camera still pulls in the barcode engine we substitute", () => {
+  const gradle = readFileSync(join(camera, "android/build.gradle"), "utf8");
+  expect(gradle).toContain('"com.google.mlkit:barcode-scanning:17.3.0"');
+  const utils = readFileSync(join(camera, "android/src/main/java/expo/modules/camera/utils/CameraUtils.kt"), "utf8");
+  expect(utils).toContain('Class.forName("com.google.mlkit.vision.barcode.BarcodeScanning")');
 });
