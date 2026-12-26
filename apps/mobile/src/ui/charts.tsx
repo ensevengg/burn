@@ -11,7 +11,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { PanResponder, StyleSheet, Text, View } from "react-native";
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from "react-native-svg";
 import { useTheme } from "../lib/theme-context";
-import { monotonePath, resample } from "../lib/series";
+import { monotonePath, resample, thinIndices } from "../lib/series";
 import { formatTokens } from "../lib/format";
 
 const PAD_TOP = 14;
@@ -19,6 +19,8 @@ const PAD_BOTTOM = 22;
 /** Room for the end-point halo so it never clips at the card edge. */
 const PAD_X = 6;
 const MORPH_MS = 460;
+/** A sparkline is about 120dp wide; a day of 30-second samples is 2,880 points. */
+const SPARK_POINTS = 144;
 
 export interface ChartPoint {
   label: string;
@@ -240,9 +242,9 @@ export function Sparkline({
   const [width, setWidth] = useState(0);
   const ink = color ?? C.text;
   const max = Math.max(ceiling, ...values, 1);
-  const coords = values.map((value, i) => ({
+  const coords = thinIndices(values, SPARK_POINTS).map((i) => ({
     x: values.length > 1 ? (i / (values.length - 1)) * width : width,
-    y: height - 2 - (value / max) * (height - 6),
+    y: height - 2 - (values[i]! / max) * (height - 6),
   }));
   const line = width > 0 && coords.length > 1 ? monotonePath(coords) : "";
   return (

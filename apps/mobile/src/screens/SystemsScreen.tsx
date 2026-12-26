@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { LayoutAnimation, StyleSheet, Text, View } from "react-native";
 import { useSystemsQuery } from "../data/queries";
 import type { MachineMetricRow, SystemRow } from "../data/repository";
@@ -20,7 +20,12 @@ type MetricKey = "cpuLoadPct" | "cpuTempC" | "ramUsedPct" | "ramTempC" | "gpuUti
 const STALE_AFTER_MS = 20 * 60_000;
 const formatWhole = (n: number) => String(Math.round(n));
 
-function MetricTile({
+/**
+ * Memoized: the screen re-renders for every sync-status change and age tick,
+ * also while hidden. `samples` keeps its identity until a sample changes
+ * (TanStack structural sharing), so never pass a derived array here.
+ */
+const MetricTile = memo(function MetricTile({
   label,
   unit,
   samples,
@@ -67,7 +72,7 @@ function MetricTile({
       )}
     </View>
   );
-}
+});
 
 function machineState(system: SystemRow, now: number): { label: string; tone: "green" | "yellow" | "red" | "muted" } {
   const latest = system.metrics.at(-1);
