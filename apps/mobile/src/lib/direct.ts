@@ -26,7 +26,8 @@ import {
 import type { SQLiteDatabase } from "expo-sqlite";
 import { invalidateEventCache } from "../data/repository";
 import { withWriteLock } from "./writelock";
-import { syncGeneration, publishMirrorChange, publishPullProgress } from "./sync-state";
+import { cancelPass, requestPull, type Round } from "./pull-pass";
+import { syncGeneration, publishMirrorChange } from "./sync-state";
 import { describeFailure, withTimeout } from "./transport";
 
 export interface DirectMachine {
@@ -55,6 +56,10 @@ export interface DirectPullStatus {
   initialSyncComplete?: boolean;
   scanMs?: number | null;
   hasMore?: boolean;
+  /** The events came from a snapshot the machine is replacing:
+   * `followUpDirectPull` fetches the rest. The value is the machine's time
+   * when the pull that got them began, for its `after`. */
+  aged?: number;
   /** From the latest /ping; gates opt-in controls such as power mode. */
   capabilities?: string[];
 }
@@ -79,15 +84,22 @@ export interface DirectPullOptions {
   /** When a machine answers with an older cached quota reading (it refreshes
    * behind the response), ask once more after this delay. Off by default. */
   quotaFollowUpMs?: number;
+  /** Take events from a snapshot older than this pull instead of waiting for
+   * the machine's next scan. Statuses then say `aged`. */
+  acceptAged?: boolean;
+  /** Called with a machine's `aged` as soon as its events are in: other
+   * machines or a slow quota read may hold the pass open much longer. */
+  onAged?: (environmentId: string, aged: number) => void;
+  /** With `followUp`: the `aged` of the status it follows. */
+  after?: number;
+  /** Pull events alone, always up to date, without showing progress: the
+   * second half of an aged pull. Reuses quota and health results like a
+   * continuation, so no regular refresh may stand on it either. */
+  followUp?: boolean;
   /** Test seam. */
   apiFor?: (endpoint: string) => LiveApi;
   now?: () => number;
 }
-
-const inFlight = new WeakMap<SQLiteDatabase, Promise<DirectPullStatus[]>>();
-const inFlightController = new WeakMap<SQLiteDatabase, AbortController>();
-const inFlightOptions = new WeakMap<SQLiteDatabase, DirectPullOptions>();
-const cancellationEpochs = new WeakMap<SQLiteDatabase, number>();
 
 type ChannelResult = { count: number; error: string | null };
 const lastChannels = new WeakMap<
@@ -322,32 +334,48 @@ export interface DiscoveredMachine {
  * Other reporters on the tailnet that are not registered yet, as reported by
  * the machines that are (ADR 0005). Best effort and read-only: unreachable
  * machines and reporters without the endpoint simply contribute nothing.
+ * `onFound` gets each machine's new finds as it answers; the returned list, in
+ * the same order, waits for all of them, up to the timeout for one that is off.
  */
 export async function discoverPeerMachines(
   db: SQLiteDatabase,
-  options: { timeoutMs?: number; apiFor?: (endpoint: string) => LiveApi } = {},
+  options: {
+    timeoutMs?: number;
+    apiFor?: (endpoint: string) => LiveApi;
+    onFound?: (machines: DiscoveredMachine[]) => void;
+  } = {},
 ): Promise<DiscoveredMachine[]> {
   const registered = await listDirectMachines(db);
   const known = new Set(registered.map((machine) => machine.slug));
-  const lists = await Promise.all(
+  const found: DiscoveredMachine[] = [];
+  await Promise.all(
     registered.map(async (machine) => {
       const api = validateLiveApi(
         options.apiFor ? options.apiFor(machine.baseUrl) : httpLiveApiFor(machine.baseUrl, fetch),
       );
-      if (!api.peers) return [];
+      if (!api.peers) return;
       const timeout = withTimeout(undefined, options.timeoutMs ?? 4_000);
+      let peers: DiscoveredMachine[];
       try {
-        return (await api.peers(timeout.signal)).peers;
+        peers = (await api.peers(timeout.signal)).peers;
       } catch {
-        return [];
+        return;
       } finally {
         timeout.cancel();
       }
+      const fresh: DiscoveredMachine[] = [];
+      for (const peer of peers) {
+        if (known.has(peer.slug)) continue;
+        known.add(peer.slug);
+        fresh.push(peer);
+      }
+      if (fresh.length === 0) return;
+      fresh.sort((a, b) => a.displayName.localeCompare(b.displayName));
+      found.push(...fresh);
+      options.onFound?.(fresh);
     }),
   );
-  const found = new Map<string, DiscoveredMachine>();
-  for (const peer of lists.flat()) if (!known.has(peer.slug) && !found.has(peer.slug)) found.set(peer.slug, peer);
-  return [...found.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  return found;
 }
 
 /**
@@ -504,71 +532,15 @@ export async function removeDirectMachine(
 
 /**
  * Probe every registered machine and merge its tail. Same concurrency and
- * cancellation contract as all mirror writers: compatible calls share the
- * pending result, and reset/disconnect aborts before any commit.
+ * cancellation contract as all mirror writers: compatible calls share the open
+ * pass, which asks machines that already answered again (`pull-pass.ts`), and
+ * reset/disconnect aborts before any commit.
  */
 export function pullDirectFromMachines(
   db: SQLiteDatabase,
   options: DirectPullOptions = {},
 ): Promise<DirectPullStatus[]> {
-  if (options.signal?.aborted)
-    return Promise.reject(new LiveError("direct pull cancelled"));
-  const generation = syncGeneration(db);
-  const epoch = cancellationEpochs.get(db) ?? 0;
-  const existing = inFlight.get(db);
-  if (existing) {
-    const running = inFlightOptions.get(db)!;
-    // Any pass resumes pending backfills, but a continuation skips quota and
-    // health requests, so it cannot stand in for a regular refresh.
-    if (
-      running.environmentId === options.environmentId &&
-      Boolean(running.full) === Boolean(options.full) &&
-      (!running.continuation || options.continuation === true)
-    )
-      return existing;
-    // A different target/full replay must run after the current pass. Even an
-    // all-machine pass may have captured membership before this target was added.
-    return existing
-      .catch(() => {})
-      .then(() => {
-        if (
-          syncGeneration(db) !== generation ||
-          (cancellationEpochs.get(db) ?? 0) !== epoch ||
-          options.signal?.aborted
-        )
-          throw new LiveError("direct pull cancelled");
-        return pullDirectFromMachines(db, options);
-      });
-  }
-  const internal = new AbortController();
-  inFlightController.set(db, internal);
-  const relayCaller = () => internal.abort(new Error("cancelled"));
-  const callerSignal = options.signal;
-  if (callerSignal !== undefined) {
-    if (callerSignal.aborted) relayCaller();
-    else callerSignal.addEventListener("abort", relayCaller, { once: true });
-  }
-  const assertActive = (): void => {
-    if (syncGeneration(db) !== generation || internal.signal.aborted)
-      throw new LiveError("direct pull cancelled");
-  };
-  const pending = pullDirectUnlocked(db, options, internal.signal, assertActive)
-    .finally(() => {
-      callerSignal?.removeEventListener("abort", relayCaller);
-      if (inFlight.get(db) === pending) {
-        inFlight.delete(db);
-        inFlightController.delete(db);
-        inFlightOptions.delete(db);
-      }
-    })
-    .catch((err: unknown) => {
-      if (err instanceof LiveError && err.message === "direct pull cancelled")
-        throw err;
-      throw err;
-    });
-  inFlight.set(db, pending);
-  inFlightOptions.set(db, options);
-  return pending;
+  return requestPull(db, options, (round, request) => pullDirectUnlocked(db, request, round));
 }
 
 /** One pass over the registered machines (or the continuation's pending
@@ -578,9 +550,9 @@ export function pullDirectFromMachines(
 async function pullDirectUnlocked(
   db: SQLiteDatabase,
   options: DirectPullOptions,
-  probeSignal: AbortSignal,
-  assertActive: () => void,
+  round: Round<DirectPullStatus>,
 ): Promise<DirectPullStatus[]> {
+  const { signal: probeSignal, assertActive } = round;
   const now = options.now ?? Date.now;
   assertActive();
   const pending = options.continuation
@@ -595,14 +567,15 @@ async function pullDirectUnlocked(
   const machines = (await listDirectMachines(db)).filter(
     (machine) =>
       (!options.environmentId || machine.id === options.environmentId) &&
+      round.wants(machine.id) &&
       (pending === null || pending.has(machine.id)),
   );
   assertActive();
   if (machines.length === 0) return [];
 
-  publishPullProgress(db, { kind: "begin", machines: machines.map((machine) => machine.id) });
+  round.begin(machines.map((machine) => machine.id));
   const statuses = await Promise.all(
-    machines.map((machine) => (async (): Promise<DirectPullStatus> => {
+    machines.map((machine) => round.ask(machine.id, async (ask): Promise<DirectPullStatus> => {
       const started = now();
       const base: DirectPullStatus = {
         environmentId: machine.id,
@@ -667,6 +640,7 @@ async function pullDirectUnlocked(
         }
         assertActive();
         if (ping.slug !== machine.slug) {
+          await ask.earlier;
           await persistDirectError(
             db,
             machine.id,
@@ -712,8 +686,8 @@ async function pullDirectUnlocked(
         });
         publishMirrorChange(db, "machines");
         const memo = channelMemo(db, machine.id);
-        const quotaTask: Promise<ChannelResult> =
-          options.continuation && memo.quotas
+        const quotaTask = ask.once("quotas", (): Promise<ChannelResult> =>
+          (options.continuation || options.followUp) && memo.quotas
             ? Promise.resolve(memo.quotas)
             : (async (): Promise<ChannelResult> => {
           const timeout = withTimeout(
@@ -763,9 +737,9 @@ async function pullDirectUnlocked(
           } finally {
             timeout.cancel();
           }
-        })().then((result) => (memo.quotas = result));
-        const metricsTask: Promise<ChannelResult> =
-          options.continuation && memo.metrics
+        })().then((result) => (memo.quotas = result)));
+        const metricsTask = ask.once("metrics", (): Promise<ChannelResult> =>
+          (options.continuation || options.followUp) && memo.metrics
             ? Promise.resolve(memo.metrics)
             : (async (): Promise<ChannelResult> => {
           if (!api.metrics || ping.osKind === "wsl") return { count: 0, error: null };
@@ -807,8 +781,9 @@ async function pullDirectUnlocked(
             if (err instanceof LiveError && err.status === 404) return { count: 0, error: null };
             return { count: 0, error: (err as Error).message };
           } finally { timeout.cancel(); }
-        })().then((result) => (memo.metrics = result));
+        })().then((result) => (memo.metrics = result)));
         // Channels publish independently, including health when event scans fail.
+        const acceptAged = options.acceptAged === true && !options.followUp && !options.full;
         const eventTask = (async () => {
           const stored = options.full
             ? null
@@ -834,6 +809,7 @@ async function pullDirectUnlocked(
             scanStartedAtMs: number;
             snapshotId?: string;
             contentHash?: string;
+            aged?: number;
             reconciliation: boolean;
             parserVersion?: string;
             savings?: boolean;
@@ -860,6 +836,9 @@ async function pullDirectUnlocked(
             (rolledBack && saved?.reconciliation === false)
               ? null
               : saved;
+          // Kept with the continuation: the follow-up must wait for the whole
+          // aged snapshot, or it would only resume it.
+          let aged = progress?.aged;
           const lastFull = await kvGetNumber(
             db,
             `direct_full_at_${machine.id}`,
@@ -890,7 +869,8 @@ async function pullDirectUnlocked(
           ) {
             const timeout = withTimeout(probeSignal, options.eventsTimeoutMs ?? 120_000);
             try {
-              const listed = await api.digests(timeout.signal);
+              const listed = await api.digests(timeout.signal, { acceptAged, after: ping.serverNowMs });
+              aged = listed.aged ? ping.serverNowMs : undefined;
               assertActive();
               const heldRaw = (
                 await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [
@@ -980,6 +960,8 @@ async function pullDirectUnlocked(
                 // completed reconciliation already downloaded in full.
                 ...(fullHash && !cursor && !restarted ? { knownHash: fullHash } : {}),
                 ...(options.full && !cursor ? { force: true } : {}),
+                ...(acceptAged && !cursor ? { acceptAged, after: ping.serverNowMs } : {}),
+                ...(options.followUp && options.after !== undefined && !cursor ? { after: options.after } : {}),
               });
             } catch (err) {
               if (
@@ -1008,6 +990,7 @@ async function pullDirectUnlocked(
               throw new LiveError("Event page identity mismatch");
             if (snapshotId && page.snapshotId !== snapshotId)
               throw new LiveError("Event snapshot changed during backfill");
+            if (!cursor) aged = page.aged ? ping.serverNowMs : undefined;
             snapshotId = page.snapshotId;
             scanStartedAtMs ??=
               page.scanStartedAtMs ??
@@ -1113,6 +1096,7 @@ async function pullDirectUnlocked(
                       scanStartedAtMs,
                       snapshotId,
                       contentHash,
+                      ...(aged === undefined ? {} : { aged }),
                       reconciliation,
                       parserVersion,
                       savings: carriesSavings,
@@ -1136,19 +1120,27 @@ async function pullDirectUnlocked(
                 );
               });
               publishMirrorChange(db, "machines");
-              return { pulled, scanMs, hasMore: false };
+              return { pulled, scanMs, hasMore: false, aged };
             }
             seenCursors.add(page.nextCursor!);
             cursor = page.nextCursor!;
           }
-          return { pulled, scanMs, hasMore: true };
-        })();
+          return { pulled, scanMs, hasMore: true, aged: undefined };
+        })().then((result) => {
+          assertActive();
+          ask.endEvents(result.hasMore ? "partial" : "done");
+          if (result.aged !== undefined) options.onAged?.(machine.id, result.aged);
+          return result;
+        });
+        eventTask.catch(() => ask.endEvents("done"));
         const [events, quotas, metrics] = await Promise.allSettled([
           eventTask,
           quotaTask,
           metricsTask,
         ]);
         assertActive();
+        // An older ask's outcome is not recorded over this one's.
+        await ask.earlier;
         const metricResult = metrics.status === "fulfilled"
           ? metrics.value : { count: 0, error: (metrics.reason as Error).message };
         const quotaResult =
@@ -1184,32 +1176,79 @@ async function pullDirectUnlocked(
           metricsError: metricResult.error,
           scanMs: events.value.scanMs,
           hasMore: events.value.hasMore,
+          ...(events.value.aged === undefined ? {} : { aged: events.value.aged }),
           initialSyncComplete: base.initialSyncComplete || !events.value.hasMore,
           clockSkewMs,
           elapsedMs: now() - started,
         };
       } catch (err) {
+        ask.endEvents("done");
         assertActive();
+        await ask.earlier;
         const failure = describeFailure(err);
         await persistDirectError(db, machine.id, failure.error, assertActive, failure.state === "offline");
         return { ...base, ...failure, elapsedMs: now() - started };
       }
-    })().then((status) => {
-      // Each machine settles on its own clock; the UI shows progress without
-      // waiting for the slowest (usually offline) machine.
-      publishPullProgress(db, { kind: "settled", environmentId: machine.id, state: status.state });
-      return status;
     })),
   );
   return statuses;
 }
 
+const followUps = new WeakMap<SQLiteDatabase, Map<string, AbortController>>();
+
+/** The one follow-up of a pull whose events were `aged`: wait for the
+ * machine's promised scan, then pull what it changed. The wait is outside the
+ * pull queue, so a refresh meanwhile is not held up. Resolves with nothing
+ * when there is nothing to report: an unchanged machine, a cancellation, an
+ * app gone to the background (`active`), or a newer follow-up taking over. */
+export async function followUpDirectPull(
+  db: SQLiteDatabase,
+  environmentId: string,
+  options: Pick<DirectPullOptions, "after" | "apiFor" | "now" | "eventsTimeoutMs" | "pingRetryWindowMs"> & { active?: () => boolean } = {},
+): Promise<DirectPullStatus[]> {
+  const { active = () => true, ...pull } = options;
+  const { after } = options;
+  let waiting = followUps.get(db);
+  if (!waiting) followUps.set(db, (waiting = new Map()));
+  // The latest pull's follow-up stands for any earlier one, whose connection
+  // may have died with the phone asleep.
+  waiting.get(environmentId)?.abort();
+  const controller = new AbortController();
+  waiting.set(environmentId, controller);
+  const generation = syncGeneration(db);
+  const stopped = () => controller.signal.aborted || syncGeneration(db) !== generation || !active();
+  try {
+    const machine = (await listDirectMachines(db)).find((entry) => entry.id === environmentId);
+    const held = await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [
+      `direct_hash_${environmentId}`,
+    ]);
+    if (!machine || stopped()) return [];
+    const api = validateLiveApi(
+      options.apiFor ? options.apiFor(machine.baseUrl) : httpLiveApiFor(machine.baseUrl, fetch),
+    );
+    const timeout = withTimeout(controller.signal, options.eventsTimeoutMs ?? 120_000);
+    try {
+      const newest = await api.events(0, timeout.signal, {
+        limit: 1, order: "desc", ...(after === undefined ? {} : { after }), ...(held ? { knownHash: held.value } : {}),
+      });
+      if (newest.notModified) return [];
+    } catch {
+      // A failed scan or a lost connection: the pull below meets it too, and
+      // records it the usual way.
+    } finally {
+      timeout.cancel();
+    }
+    if (stopped()) return [];
+  } finally {
+    if (waiting.get(environmentId) === controller) waiting.delete(environmentId);
+  }
+  return pullDirectFromMachines(db, { ...pull, environmentId, followUp: true });
+}
+
 export function cancelDirectPull(db: SQLiteDatabase): void {
-  cancellationEpochs.set(db, (cancellationEpochs.get(db) ?? 0) + 1);
-  inFlightController.get(db)?.abort();
-  inFlightController.delete(db);
-  inFlight.delete(db);
-  inFlightOptions.delete(db);
+  for (const controller of followUps.get(db)?.values() ?? []) controller.abort();
+  followUps.delete(db);
+  cancelPass(db);
 }
 async function persistDirectError(
   db: SQLiteDatabase,
@@ -1220,8 +1259,10 @@ async function persistDirectError(
 ) {
   await withWriteLock(async () => {
     assertActive();
-    // A successful ping clears the flag; only a failure to connect sets it.
+    // Only a failure to connect sets the flag. A ping clears it, and so does
+    // this: an older ask of the pass may have failed after that ping.
     if (unreachable) await kvSetString(db, unreachableKey(id), "1");
+    else await kvDelete(db, unreachableKey(id));
     await db.runAsync("update direct_machines set last_error=? where id=?", [
       error,
       id,
