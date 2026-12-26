@@ -1,38 +1,27 @@
-import { describe, expect, test } from "bun:test";
-import {
-  bucketEvents,
-  buildSeries,
-  computeGranularityMax,
-  eventTokens,
-  type EventRow,
-} from "../src/data/repository";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { MachineEventInput } from "@burn/sync-api";
+import { eventTokens, queryGranularityMax, queryWindowOverview } from "../src/data/repository";
+import { mergePeerEvents, preparePeerEvents } from "../src/lib/mirror-writes";
+import { mirrorFixture } from "./mirror-fixture";
 
 const IST = "Asia/Kolkata";
 const UTC = "UTC";
 
-/** Minimal EventRow factory — only aggregation-relevant fields vary. */
-function event(overrides: Partial<EventRow> & { occurredAtMs: number; sessionId: string }): EventRow {
-  return {
-    eventId: overrides.sessionId + "-m",
-    environmentId: "env-1",
-    client: "codex",
-    providerId: "openai",
-    modelId: "gpt-5.2-codex",
-    sessionId: overrides.sessionId,
-    sessionTitle: null,
-    workspaceLabel: null,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    reasoningTokens: 0,
-    messageCount: 1,
-    durationMs: null,
-    cost: 0,
-    costSource: "estimated",
-    costIsComplete: true,
-    ...overrides,
-  };
+afterEach(() => { setSystemTime(); });
+
+/** A mirror holding these events; only aggregation-relevant fields vary. */
+async function mirror(...events: (Partial<MachineEventInput> & { at: string })[]) {
+  setSystemTime(new Date("2026-09-10T00:00:00Z"));
+  const fx = mirrorFixture();
+  await mergePeerEvents(fx.db, preparePeerEvents("env-1", "one", events.map(({ at, ...over }, i) => ({
+    client: "codex", providerId: "openai", modelId: "gpt-5.2-codex", sessionId: `s${i}`, sessionTitle: null,
+    workspaceKey: null, workspaceLabel: null, agent: null, occurredAtMs: Date.parse(at), sourceOffsetMinutes: 0,
+    sourceTimezone: "UTC", sourceLocalDate: at.slice(0, 10), inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+    cacheWriteTokens: 0, reasoningTokens: 0, messageCount: 1, isTurnStart: false, durationMs: null, cost: "0",
+    costSource: "estimated", costIsComplete: true, modelAttributionConflicted: false,
+    parserVersion: "tokscale-4.21.0", dedupKey: `k${i}`, ...over,
+  }))), () => {});
+  return fx.db;
 }
 
 describe("eventTokens", () => {
@@ -49,80 +38,39 @@ describe("eventTokens", () => {
   });
 });
 
-describe("bucketEvents", () => {
-  test("day buckets respect the reporting timezone, not the device", () => {
+describe("overview series", () => {
+  const series = async (db: Awaited<ReturnType<typeof mirror>>, zone: string) =>
+    (await queryWindowOverview(db, zone, null, "daily")).series;
+
+  test("day buckets respect the reporting timezone, not the device", async () => {
     // 2026-09-04T20:30Z is Sep 5 in IST, Sep 4 in UTC.
-    const events = [
-      event({ occurredAtMs: Date.parse("2026-09-04T20:30:00Z"), sessionId: "s1", inputTokens: 10 }),
-    ];
-    const ist = bucketEvents(events, IST, "daily");
-    const utc = bucketEvents(events, UTC, "daily");
-    expect([...ist.keys()]).toEqual(["2026-09-05"]);
-    expect([...utc.keys()]).toEqual(["2026-09-04"]);
+    const db = await mirror({ at: "2026-09-04T20:30:00Z", inputTokens: 10 });
+    expect((await series(db, IST)).map((b) => b.key)).toEqual(["2026-09-05"]);
+    expect((await series(db, UTC)).map((b) => b.key)).toEqual(["2026-09-04"]);
   });
 
-  test("aggregates tokens, cost, and the cache splits per day", () => {
-    const events = [
-      event({
-        occurredAtMs: Date.parse("2026-09-05T06:00:00Z"),
-        sessionId: "s1",
-        inputTokens: 100,
-        outputTokens: 50,
-        cacheReadTokens: 400,
-        cacheWriteTokens: 20,
-        cost: 0.5,
-      }),
-      event({
-        occurredAtMs: Date.parse("2026-09-05T07:00:00Z"),
-        sessionId: "s2",
-        inputTokens: 10,
-        outputTokens: 5,
-        cost: 0.25,
-      }),
-    ];
-    const agg = bucketEvents(events, IST, "daily").get("2026-09-05")!;
-    expect(agg.tokens).toBe(585);
-    expect(agg.cost).toBeCloseTo(0.75);
-    expect(agg.cacheReadTokens).toBe(400);
+  test("aggregates tokens, cost, and the cache splits per day", async () => {
+    const db = await mirror(
+      { at: "2026-09-05T06:00:00Z", inputTokens: 100, outputTokens: 50, cacheReadTokens: 400, cacheWriteTokens: 20, cost: "0.5" },
+      { at: "2026-09-05T07:00:00Z", inputTokens: 10, outputTokens: 5, cost: "0.25" },
+    );
+    expect(await series(db, IST)).toEqual([{
+      key: "2026-09-05", label: expect.any(String), tokens: 585, cost: 0.75, stacks: { All: 585 },
+      inputTokens: 110, cacheReadTokens: 400, cacheWriteTokens: 20,
+    }]);
   });
 });
 
-describe("computeGranularityMax", () => {
-  const events = [
-    event({ occurredAtMs: Date.parse("2026-08-20T06:00:00Z"), sessionId: "a", inputTokens: 3_000_000 }),
-    event({ occurredAtMs: Date.parse("2026-09-05T06:00:00Z"), sessionId: "b", inputTokens: 700_000 }),
-  ];
-  test("daily max ignores the window and reports the historical peak", () => {
-    expect(computeGranularityMax(events, IST, "daily")).toBe(3_000_000);
+describe("historical peak", () => {
+  const history = () => mirror(
+    { at: "2026-08-20T06:00:00Z", inputTokens: 3_000_000 },
+    { at: "2026-09-04T06:00:00Z", inputTokens: 700_000 },
+    { at: "2026-09-05T06:00:00Z", inputTokens: 2_600_000 },
+  );
+  test("the daily peak covers all history", async () => {
+    expect(await queryGranularityMax(await history(), IST, "daily")).toMatchObject({ tokens: 3_000_000 });
   });
-  test("monthly buckets sum days before taking the max", () => {
-    // The two events land in different months — the max is the larger single month.
-    expect(computeGranularityMax(events, IST, "monthly")).toBe(3_000_000);
+  test("monthly buckets sum days before taking the peak", async () => {
+    expect(await queryGranularityMax(await history(), IST, "monthly")).toMatchObject({ tokens: 3_300_000 });
   });
-});
-
-describe("buildSeries", () => {
-  const events = [
-    event({
-      occurredAtMs: Date.parse("2026-09-05T06:00:00Z"),
-      sessionId: "s1",
-      modelId: "glm-4.7",
-      inputTokens: 1000,
-    }),
-    event({
-      occurredAtMs: Date.parse("2026-09-05T07:00:00Z"),
-      sessionId: "s2",
-      modelId: "gpt-5.2-codex",
-      inputTokens: 500,
-    }),
-  ];
-
-  test("series carries per-bucket cache splits", () => {
-    const series = buildSeries(events, IST, "daily", "model");
-    expect(series).toHaveLength(1);
-    expect(series[0]!.stacks["glm-4.7"]).toBe(1000);
-    expect(series[0]!.stacks["gpt-5.2-codex"]).toBe(500);
-    expect(series[0]!.inputTokens).toBe(1500);
-  });
-
 });

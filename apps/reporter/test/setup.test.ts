@@ -70,6 +70,9 @@ describe("tailnet address", () => {
     expect(tailnetAddress({ lo: [entry("127.0.0.1", true)], eth0: [entry("192.168.1.9")], tailscale0: [entry("fd7a::1", false, "IPv6"), entry("100.101.102.103")] })).toBe("100.101.102.103");
     expect(tailnetAddress({ eth0: [entry("192.168.1.9"), entry("100.63.0.1"), entry("100.128.0.1"), entry("10.100.64.1")] })).toBeNull();
     expect(tailnetAddress({ utun4: [entry("100.64.0.1")] }, "darwin")).toBe("100.64.0.1");
+    expect(tailnetAddress({ Tailscale: [entry("100.64.0.1")] }, "win32")).toBe("100.64.0.1");
+    // Carrier NAT hands out the same range.
+    expect(tailnetAddress({ wwan0: [entry("100.64.0.1")] })).toBeNull();
     expect(tailnetAddress({})).toBeNull();
   });
 
@@ -115,6 +118,39 @@ describe("following Tailscale", () => {
       address = null;
       await Bun.sleep(60);
       expect(live.current().hostname).toBe("127.0.0.2");
+    } finally {
+      live.stop();
+    }
+  });
+
+  test.skipIf(platform() !== "linux")("Tailscale's interface appearing asks the CLI at once, and only the CLI's address is bound", async () => {
+    let up: string | null = null;
+    let cli: string | null = null;
+    let asked = 0;
+    const bound: string[] = [];
+    const live = await superviseLiveServer(config, {
+      port: 0, deps, pollMs: 60_000, glanceMs: 5,
+      glance: () => up, detect: async () => { asked++; return cli; },
+      onBound: (handle) => bound.push(handle.hostname),
+    });
+    try {
+      await Bun.sleep(40);
+      expect(asked).toBe(1);
+      // An interface the CLI does not confirm binds nothing, and is asked
+      // about once rather than on every glance.
+      up = "100.64.0.1";
+      await Bun.sleep(40);
+      expect(asked).toBe(2);
+      expect(bound).toEqual(["127.0.0.1"]);
+      up = null;
+      await Bun.sleep(20);
+      [up, cli] = ["100.64.0.1", "127.0.0.2"];
+      await Bun.sleep(80);
+      expect(bound).toEqual(["127.0.0.1", "127.0.0.2"]);
+      // Bound to the tailnet: no more glancing.
+      up = "100.64.0.2";
+      await Bun.sleep(40);
+      expect(asked).toBe(3);
     } finally {
       live.stop();
     }
@@ -207,7 +243,7 @@ describe("following Tailscale", () => {
   test("an explicit --bind is never moved", async () => {
     let asked = 0;
     const live = await superviseLiveServer(config, {
-      bind: "127.0.0.1", port: 0, deps, pollMs: 5, detect: async () => { asked++; return "127.0.0.2"; },
+      bind: "127.0.0.1", port: 0, deps, pollMs: 5, glanceMs: 5, glance: () => "100.64.0.1", detect: async () => { asked++; return "127.0.0.2"; },
     });
     await Bun.sleep(40);
     expect(live.current().hostname).toBe("127.0.0.1");

@@ -91,7 +91,7 @@ bun run reporter -- install-service   # or `daemon` to run in this terminal only
 ## Sync, in short
 
 - **Incremental:** only new rows travel.
-- **Warm:** reporters scan in the background, so a pull does not wait for one.
+- **Warm:** reporters scan in the background, so a pull does not wait for one. After 10 minutes without a phone they scan less often; the next pull shows the last scan at once and adds the newest rows when a new one finishes.
 - **Resumable:** big backfills continue while the app is open.
 - **Self-correcting:** a daily reconcile catches late records and price fixes, downloading only from the first day that changed.
 - **Independent:** a failed quota check never wipes good data.

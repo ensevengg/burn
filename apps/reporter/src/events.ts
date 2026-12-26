@@ -49,27 +49,32 @@ export const eventExportRowSchema = z.object({
 });
 export type EventExportRow = z.infer<typeof eventExportRowSchema>;
 
+/** One JSONL line, validated; null for a blank line. */
+export function parseEventLine(text: string, number: number): EventExportRow | null {
+  const line = text.trim();
+  if (line === "") return null;
+  let json: unknown;
+  try {
+    json = JSON.parse(line);
+  } catch (err) {
+    throw new Error(`burn-events line ${number}: invalid JSON — ${(err as Error).message}`);
+  }
+  const parsed = eventExportRowSchema.safeParse(json);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new Error(
+      `burn-events line ${number} schema drift at ${issue?.path.join(".") ?? "?"}: ${issue?.message ?? "invalid"} (tokscale output changed? check the pin)`,
+    );
+  }
+  return parsed.data;
+}
+
 /** D2: every payload is schema-validated; on mismatch, fail loudly. */
 export function parseEventsJsonl(text: string): EventExportRow[] {
   const rows: EventExportRow[] = [];
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
-    if (line === "") continue;
-    let json: unknown;
-    try {
-      json = JSON.parse(line);
-    } catch (err) {
-      throw new Error(`burn-events line ${i + 1}: invalid JSON — ${(err as Error).message}`);
-    }
-    const parsed = eventExportRowSchema.safeParse(json);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new Error(
-        `burn-events line ${i + 1} schema drift at ${issue?.path.join(".") ?? "?"}: ${issue?.message ?? "invalid"} (tokscale output changed? check the pin)`,
-      );
-    }
-    rows.push(parsed.data);
+  for (const [index, line] of text.split("\n").entries()) {
+    const row = parseEventLine(line, index + 1);
+    if (row !== null) rows.push(row);
   }
   return rows;
 }
