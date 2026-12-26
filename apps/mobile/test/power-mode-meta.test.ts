@@ -45,7 +45,7 @@ test("rpm formatting groups thousands", () => {
 
 test("control failures read as plain language", () => {
   expect(controlFailure(new LiveUnreachableError("http://100.1.2.3:8787/controls/power-mode: Network request failed"), "CachyOS"))
-    .toBe("Couldn't reach CachyOS. Try again once it's back online.");
+    .toBe("Couldn't reach CachyOS.");
   expect(controlFailure(new LiveUnreachableError("http://x/controls/power-mode: timed out after 12000ms"), "CachyOS"))
     .toContain("didn't answer in time");
   const refused = new LiveError("http://x/controls/power-mode: The machine refused the change. Sign in…", 403);
