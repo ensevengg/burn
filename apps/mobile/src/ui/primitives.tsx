@@ -352,7 +352,7 @@ const styles = StyleSheet.create({
     borderWidth: hairline,
   },
   segment: { flex: 1, alignItems: "center", justifyContent: "center" },
-  row: { flexDirection: "row", alignItems: "center", paddingVertical: 13, gap: spacing.m },
+  row: { flexDirection: "row", alignItems: "center", minHeight: 52, paddingVertical: 13, gap: spacing.m },
   empty: {
     marginHorizontal: gutter - 4,
     marginVertical: 6,

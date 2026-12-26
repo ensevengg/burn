@@ -63,11 +63,7 @@ export function SettingsScreen() {
         <Row
           first
           title="Backend"
-          subtitle={
-            mode === "direct"
-              ? "Reads your machines directly over Tailscale. Cached history stays available offline."
-              : "Bundled demo data. Choose Tailscale during setup to connect real machines."
-          }
+          subtitle={mode === "direct" ? undefined : "Clear demo data to connect your machines."}
           trailing={<Chip tone={mode === "direct" ? "green" : "yellow"} dot>{mode === "direct" ? "Tailscale" : "Demo"}</Chip>}
         />
         {mode === "direct" && (
@@ -80,7 +76,7 @@ export function SettingsScreen() {
         )}
         <Row
           title="Reporting timezone"
-          subtitle={`${reportingTimezone} · days and months bucket here at render time`}
+          subtitle={reportingTimezone}
           onPress={() => {
             LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
             setTzPicker(!tzPicker);
@@ -122,7 +118,6 @@ export function SettingsScreen() {
           first
           destructive
           title={mode === "direct" ? "Disconnect & wipe local cache" : "Clear demo data"}
-          subtitle="Asks before deleting anything. Your machines keep their data."
           onPress={confirmWipe}
         />
       </Card>
