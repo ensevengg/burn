@@ -13,28 +13,19 @@ export function Card({ children, style }: { children: ReactNode; style?: StylePr
   );
 }
 
-/** Small uppercase section label with an optional trailing note or action. */
+/** Small uppercase section label with an optional trailing note. */
 export function SectionTitle({
   children,
   trailing,
-  onTrailingPress,
 }: {
   children: ReactNode;
   trailing?: string | undefined;
-  onTrailingPress?: (() => void) | undefined;
 }) {
   const { C } = useTheme();
   return (
     <View style={styles.sectionRow}>
       <Text style={[type.eyebrow, { color: C.muted, flex: 1 }]}>{children}</Text>
-      {trailing !== undefined &&
-        (onTrailingPress ? (
-          <Pressable hitSlop={10} onPress={onTrailingPress} accessibilityRole="button">
-            <Text style={[type.muted, { color: C.text, fontWeight: "600" }]}>{trailing}</Text>
-          </Pressable>
-        ) : (
-          <Text style={[type.muted, { color: C.faint }]}>{trailing}</Text>
-        ))}
+      {trailing !== undefined && <Text style={[type.muted, { color: C.faint }]}>{trailing}</Text>}
     </View>
   );
 }
