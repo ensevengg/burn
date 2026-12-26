@@ -55,6 +55,10 @@ export interface DirectPullStatus {
   initialSyncComplete?: boolean;
   scanMs?: number | null;
   hasMore?: boolean;
+  /** The events came from a snapshot the machine is replacing:
+   * `followUpDirectPull` fetches the rest. The value is the machine's time
+   * when the pull that got them began, for its `after`. */
+  aged?: number;
   /** From the latest /ping; gates opt-in controls such as power mode. */
   capabilities?: string[];
 }
@@ -79,6 +83,15 @@ export interface DirectPullOptions {
   /** When a machine answers with an older cached quota reading (it refreshes
    * behind the response), ask once more after this delay. Off by default. */
   quotaFollowUpMs?: number;
+  /** Take events from a snapshot older than this pull instead of waiting for
+   * the machine's next scan. Statuses then say `aged`. */
+  acceptAged?: boolean;
+  /** With `followUp`: the `aged` of the status it follows. */
+  after?: number;
+  /** Pull events alone, always up to date, without showing progress: the
+   * second half of an aged pull. Reuses quota and health results like a
+   * continuation, so no regular refresh may stand on it either. */
+  followUp?: boolean;
   /** Test seam. */
   apiFor?: (endpoint: string) => LiveApi;
   now?: () => number;
@@ -560,6 +573,7 @@ export function pullDirectFromMachines(
     const running = pass.options;
     if (
       !running.full && !running.continuation && !options.full && !options.continuation &&
+      !running.followUp && !options.followUp &&
       (!running.environmentId || running.environmentId === options.environmentId)
     ) {
       const again = [...pass.answered].filter((id) => !options.environmentId || id === options.environmentId);
@@ -570,7 +584,8 @@ export function pullDirectFromMachines(
     if (
       running.environmentId === options.environmentId &&
       Boolean(running.full) === Boolean(options.full) &&
-      (!running.continuation || options.continuation === true)
+      (!running.continuation || options.continuation === true) &&
+      (!running.followUp || options.followUp === true)
     )
       return existing;
     // A different target/full replay must run after the current pass. Even an
@@ -733,7 +748,8 @@ async function pullDirectUnlocked(
 
   if (!joining) {
     for (const machine of machines) pass.asking.set(machine.id, 1);
-    publishPullProgress(db, { kind: "begin", machines: machines.map((machine) => machine.id) });
+    if (!options.followUp)
+      publishPullProgress(db, { kind: "begin", machines: machines.map((machine) => machine.id) });
   }
   const statuses = await Promise.all(
     machines.map((machine) => {
@@ -848,7 +864,7 @@ async function pullDirectUnlocked(
         publishMirrorChange(db, "machines");
         const memo = channelMemo(db, machine.id);
         const quotaTask = oncePerPass(pass, machine.id, "quotas", (): Promise<ChannelResult> =>
-          options.continuation && memo.quotas
+          (options.continuation || options.followUp) && memo.quotas
             ? Promise.resolve(memo.quotas)
             : (async (): Promise<ChannelResult> => {
           const timeout = withTimeout(
@@ -900,7 +916,7 @@ async function pullDirectUnlocked(
           }
         })().then((result) => (memo.quotas = result)));
         const metricsTask = oncePerPass(pass, machine.id, "metrics", (): Promise<ChannelResult> =>
-          options.continuation && memo.metrics
+          (options.continuation || options.followUp) && memo.metrics
             ? Promise.resolve(memo.metrics)
             : (async (): Promise<ChannelResult> => {
           if (!api.metrics || ping.osKind === "wsl") return { count: 0, error: null };
@@ -944,6 +960,7 @@ async function pullDirectUnlocked(
           } finally { timeout.cancel(); }
         })().then((result) => (memo.metrics = result)));
         // Channels publish independently, including health when event scans fail.
+        const acceptAged = options.acceptAged === true && !options.followUp && !options.full;
         const eventTask = (async () => {
           const stored = options.full
             ? null
@@ -969,6 +986,7 @@ async function pullDirectUnlocked(
             scanStartedAtMs: number;
             snapshotId?: string;
             contentHash?: string;
+            aged?: number;
             reconciliation: boolean;
             parserVersion?: string;
             savings?: boolean;
@@ -995,6 +1013,9 @@ async function pullDirectUnlocked(
             (rolledBack && saved?.reconciliation === false)
               ? null
               : saved;
+          // Kept with the continuation: the follow-up must wait for the whole
+          // aged snapshot, or it would only resume it.
+          let aged = progress?.aged;
           const lastFull = await kvGetNumber(
             db,
             `direct_full_at_${machine.id}`,
@@ -1025,7 +1046,8 @@ async function pullDirectUnlocked(
           ) {
             const timeout = withTimeout(probeSignal, options.eventsTimeoutMs ?? 120_000);
             try {
-              const listed = await api.digests(timeout.signal);
+              const listed = await api.digests(timeout.signal, { acceptAged, after: ping.serverNowMs });
+              aged = listed.aged ? ping.serverNowMs : undefined;
               assertActive();
               const heldRaw = (
                 await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [
@@ -1115,6 +1137,8 @@ async function pullDirectUnlocked(
                 // completed reconciliation already downloaded in full.
                 ...(fullHash && !cursor && !restarted ? { knownHash: fullHash } : {}),
                 ...(options.full && !cursor ? { force: true } : {}),
+                ...(acceptAged && !cursor ? { acceptAged, after: ping.serverNowMs } : {}),
+                ...(options.followUp && options.after !== undefined && !cursor ? { after: options.after } : {}),
               });
             } catch (err) {
               if (
@@ -1143,6 +1167,7 @@ async function pullDirectUnlocked(
               throw new LiveError("Event page identity mismatch");
             if (snapshotId && page.snapshotId !== snapshotId)
               throw new LiveError("Event snapshot changed during backfill");
+            if (!cursor) aged = page.aged ? ping.serverNowMs : undefined;
             snapshotId = page.snapshotId;
             scanStartedAtMs ??=
               page.scanStartedAtMs ??
@@ -1248,6 +1273,7 @@ async function pullDirectUnlocked(
                       scanStartedAtMs,
                       snapshotId,
                       contentHash,
+                      ...(aged === undefined ? {} : { aged }),
                       reconciliation,
                       parserVersion,
                       savings: carriesSavings,
@@ -1272,12 +1298,12 @@ async function pullDirectUnlocked(
               });
               publishMirrorChange(db, "machines");
               pass.answered.add(machine.id);
-              return { pulled, scanMs, hasMore: false };
+              return { pulled, scanMs, hasMore: false, aged };
             }
             seenCursors.add(page.nextCursor!);
             cursor = page.nextCursor!;
           }
-          return { pulled, scanMs, hasMore: true };
+          return { pulled, scanMs, hasMore: true, aged: undefined };
         })();
         const [events, quotas, metrics] = await Promise.allSettled([
           eventTask,
@@ -1315,6 +1341,7 @@ async function pullDirectUnlocked(
           metricsError: metricResult.error,
           scanMs: events.value.scanMs,
           hasMore: events.value.hasMore,
+          ...(events.value.aged === undefined ? {} : { aged: events.value.aged }),
           initialSyncComplete: base.initialSyncComplete || !events.value.hasMore,
           clockSkewMs,
           elapsedMs: now() - started,
@@ -1339,7 +1366,60 @@ async function pullDirectUnlocked(
   return statuses;
 }
 
+const followUps = new WeakMap<SQLiteDatabase, Map<string, AbortController>>();
+
+/** The one follow-up of a pull whose events were `aged`: wait for the
+ * machine's promised scan, then pull what it changed. The wait is outside the
+ * pull queue, so a refresh meanwhile is not held up. Resolves with nothing
+ * when there is nothing to report: an unchanged machine, a cancellation, an
+ * app gone to the background (`active`), or a newer follow-up taking over. */
+export async function followUpDirectPull(
+  db: SQLiteDatabase,
+  environmentId: string,
+  options: Pick<DirectPullOptions, "after" | "apiFor" | "now" | "eventsTimeoutMs" | "pingRetryWindowMs"> & { active?: () => boolean } = {},
+): Promise<DirectPullStatus[]> {
+  const { active = () => true, ...pull } = options;
+  const { after } = options;
+  let waiting = followUps.get(db);
+  if (!waiting) followUps.set(db, (waiting = new Map()));
+  // The latest pull's follow-up stands for any earlier one, whose connection
+  // may have died with the phone asleep.
+  waiting.get(environmentId)?.abort();
+  const controller = new AbortController();
+  waiting.set(environmentId, controller);
+  const generation = syncGeneration(db);
+  const stopped = () => controller.signal.aborted || syncGeneration(db) !== generation || !active();
+  try {
+    const machine = (await listDirectMachines(db)).find((entry) => entry.id === environmentId);
+    const held = await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [
+      `direct_hash_${environmentId}`,
+    ]);
+    if (!machine || stopped()) return [];
+    const api = validateLiveApi(
+      options.apiFor ? options.apiFor(machine.baseUrl) : httpLiveApiFor(machine.baseUrl, fetch),
+    );
+    const timeout = withTimeout(controller.signal, options.eventsTimeoutMs ?? 120_000);
+    try {
+      const newest = await api.events(0, timeout.signal, {
+        limit: 1, order: "desc", ...(after === undefined ? {} : { after }), ...(held ? { knownHash: held.value } : {}),
+      });
+      if (newest.notModified) return [];
+    } catch {
+      // A failed scan or a lost connection: the pull below meets it too, and
+      // records it the usual way.
+    } finally {
+      timeout.cancel();
+    }
+    if (stopped()) return [];
+  } finally {
+    if (waiting.get(environmentId) === controller) waiting.delete(environmentId);
+  }
+  return pullDirectFromMachines(db, { ...pull, environmentId, followUp: true });
+}
+
 export function cancelDirectPull(db: SQLiteDatabase): void {
+  for (const controller of followUps.get(db)?.values() ?? []) controller.abort();
+  followUps.delete(db);
   cancellationEpochs.set(db, (cancellationEpochs.get(db) ?? 0) + 1);
   inFlightController.get(db)?.abort();
   inFlightController.delete(db);

@@ -58,6 +58,19 @@ interface SnapshotDeps {
   localProviders?: () => LocalProviders;
 }
 
+/** How long after the last request the warm timer keeps its normal cadence. */
+export const DEMAND_WINDOW_MS = 10 * 60_000;
+/** How old the timer lets a snapshot grow while nobody is asking. Scanning at
+ * all then keeps tokscale's own parse and price caches current, so the scan a
+ * returning phone waits for stays short. */
+export const IDLE_REFRESH_MS = 5 * 60_000;
+
+/** Pause between the start of one scan and one asked for by a refresh: four
+ * times the last scan, so repeated refreshes keep the exporter busy at most a
+ * quarter of the time (more only when a scan takes over 4 s). */
+const RENEW_REST_MIN_MS = 1_000;
+const RENEW_REST_MAX_MS = 15_000;
+
 /** A normalized full snapshot covers every requested window. One scan promise
  * is shared by HTTP consumers; old generations remain briefly pageable.
  *
@@ -65,7 +78,14 @@ interface SnapshotDeps {
  * timer instead of inside a phone's request, which otherwise waits for the
  * exporter (and, once an hour, for tokscale to re-download its pricing data).
  * Requests are answered from the newest finished snapshot, at most one
- * refresh interval behind the sources, the same bound the cache TTL gives. */
+ * refresh interval behind the sources, the same bound the cache TTL gives.
+ *
+ * That cadence only runs while a phone has asked recently. After
+ * DEMAND_WINDOW_MS without one, the timer lets a snapshot age to
+ * IDLE_REFRESH_MS. A phone coming back starts a scan with its ping. Its event
+ * request waits for that scan, unless it asks for the aged snapshot meanwhile
+ * (`aged`) because it will ask again. Such a phone also names the moment its
+ * pull began, and gets a scan from after it, however warm the snapshot. */
 export class MachineSnapshots {
   private latest: MachineSnapshot | null = null;
   private pending: Promise<MachineSnapshot> | null = null;
@@ -73,9 +93,22 @@ export class MachineSnapshots {
   private sourceFingerprint: string | null = null;
   private refreshedAt = -Infinity;
   private warmers = 0;
+  private warmIntervalMs = 0;
+  private demandAt = -Infinity;
+  /** The snapshot aged past what the normal cadence allows while nobody was
+   * asking: requests wait for the next scan instead of being served it. */
+  private lapsed = false;
   /** The last scan failed: requests wait for the next one so the phone is
    * told, instead of being served an ever-older snapshot in silence. */
   private failed = false;
+  /** When the last scan began, and the last one that succeeded: its snapshot
+   * holds everything written before then. */
+  private startedAt = -Infinity;
+  private verifiedAt = -Infinity;
+  private lastScanMs = 0;
+  /** A refresh wants a scan begun at or after this. */
+  private renewAfter = -Infinity;
+  private renewal: { timer: ReturnType<typeof setTimeout>; begun: Promise<void>; begin: () => void } | null = null;
   /** Whether the scan in flight bypasses the fingerprint fast path. */
   private pendingForced = false;
   private readonly history = new Map<
@@ -98,10 +131,32 @@ export class MachineSnapshots {
     entry.touchedAt = this.now();
     return entry.snapshot;
   }
-  /** Scan now and on every interval; returns the stop function. Failures are
+  /** Whether a phone asked recently enough to keep the normal cadence. */
+  private wanted(): boolean {
+    const idleMs = this.now() - this.demandAt;
+    return idleMs >= 0 && idleMs < DEMAND_WINDOW_MS;
+  }
+  /** A phone is here: resume the normal cadence. If the snapshot aged while
+   * nobody was asking, start replacing it now; the phone pings before it asks
+   * for events, so part of that scan is over by then. */
+  wake(): void {
+    this.noteDemand();
+    if (this.lapsed && !this.pending) void this.refresh(false).catch(() => {});
+  }
+  private noteDemand(): void {
+    if (
+      this.warmers > 0 && this.latest !== null && !this.wanted() &&
+      this.now() - this.refreshedAt >= (this.deps.ttlMs ?? 30_000) + this.warmIntervalMs
+    )
+      this.lapsed = true;
+    this.demandAt = this.now();
+  }
+  /** Scan now and on every interval while a phone keeps asking, and every
+   * IDLE_REFRESH_MS otherwise; returns the stop function. Failures are
    * reported once per distinct message, not once per tick. */
   keepWarm(intervalMs = 30_000, report: (message: string) => void = () => {}): () => void {
     this.warmers++;
+    this.warmIntervalMs = intervalMs;
     let reported: string | null = null;
     // A scan that keeps failing (schema drift, a pin mismatch, a timeout) is
     // retried ever less often, up to five minutes apart: with nobody asking,
@@ -112,6 +167,7 @@ export class MachineSnapshots {
     const tick = () => {
       if (this.pending || this.fresh()) return;
       const now = this.now();
+      if (this.latest && !this.wanted() && now >= this.refreshedAt && now - this.refreshedAt < IDLE_REFRESH_MS) return;
       if (failures > 0 && now >= failedAt && now < retryAt) return;
       this.refresh(false).then(
         () => {
@@ -131,23 +187,73 @@ export class MachineSnapshots {
     const timer = setInterval(tick, intervalMs);
     return () => {
       clearInterval(timer);
-      this.warmers--;
+      if (--this.warmers > 0 || !this.renewal) return;
+      clearTimeout(this.renewal.timer);
+      this.renewal.begin();
+      this.renewal = null;
     };
   }
   private fresh(): boolean {
     return (
       this.latest !== null &&
+      !this.lapsed &&
       this.now() >= this.refreshedAt &&
       this.now() - this.refreshedAt < (this.deps.ttlMs ?? 30_000)
     );
   }
+  /** The latest snapshot, if it aged while nobody was asking or is from
+   * before `after`; a scan from after that then runs or is due. Null when it
+   * is current, and when it must not be trusted (a failed scan, a clock set
+   * back behind it). */
+  aged(after = -Infinity): MachineSnapshot | null {
+    this.wake();
+    if (this.warmers === 0 || this.failed || this.latest === null || this.now() < this.refreshedAt) return null;
+    if (this.verifiedAt < after) {
+      this.renewAfter = Math.max(this.renewAfter, Math.min(after, this.now()));
+      this.renew();
+    } else if (!this.lapsed) return null;
+    return this.keep(this.latest);
+  }
+  /** Scan for `renewAfter`, unless a scan that serves it has begun. */
+  private renew(): void {
+    // A scan in flight from before it comes back here when it ends.
+    if (this.pending || this.renewal || this.startedAt >= this.renewAfter) return;
+    const rest = Math.min(RENEW_REST_MAX_MS, Math.max(RENEW_REST_MIN_MS, 4 * this.lastScanMs));
+    const wait = Math.min(rest, this.startedAt + rest - this.now());
+    if (wait <= 0) return void this.refresh(false).catch(() => {});
+    let begin = () => {};
+    const begun = new Promise<void>((resolve) => (begin = resolve));
+    const timer = setTimeout(() => {
+      this.renewal = null;
+      if (!this.pending && this.startedAt < this.renewAfter) void this.refresh(false).catch(() => {});
+      begin();
+    }, wait);
+    this.renewal = { timer, begun, begin };
+  }
+  /** The snapshot for a request that names `after`: the follow-up of an aged
+   * answer, or one `aged` had nothing for. Waits for the scan promised to it
+   * and asks for none itself, except to report whether a failure persists. */
+  async since(after: number): Promise<MachineSnapshot> {
+    const wanted = Math.min(after, this.now());
+    while (this.verifiedAt < wanted && (this.pending || this.renewal)) await (this.pending ?? this.renewal!.begun);
+    return this.failed ? (this.pending ?? this.refresh(false)) : this.get();
+  }
+  /** A snapshot served long after it was last paged (an idle spell, a machine
+   * that slept) stays pageable, or its second page would answer 410. */
+  private keep(snapshot: MachineSnapshot): MachineSnapshot {
+    this.history.set(snapshot.id, { snapshot, touchedAt: this.now() });
+    return snapshot;
+  }
   get(force = false): Promise<MachineSnapshot> {
+    // A forced read starts its own scan below; one more would only delay it.
+    if (force) this.noteDemand();
+    else this.wake();
     // Warm stores answer from the finished snapshot while a scan runs. A
-    // forced read, a failed scan or a clock set back behind the last
-    // refresh still waits for a scan.
-    if (!force && this.warmers > 0 && this.latest && !this.failed && this.now() >= this.refreshedAt) {
+    // forced read, a failed scan, a snapshot that aged while nobody was asking
+    // or a clock set back behind the last refresh still waits for a scan.
+    if (!force && this.warmers > 0 && this.latest && !this.failed && !this.lapsed && this.now() >= this.refreshedAt) {
       if (!this.pending && !this.fresh()) void this.refresh(false).catch(() => {});
-      return Promise.resolve(this.latest);
+      return Promise.resolve(this.keep(this.latest));
     }
     if (this.pending) {
       // A forced read must not settle for an unforced scan already running
@@ -160,19 +266,27 @@ export class MachineSnapshots {
   }
   private refresh(force: boolean): Promise<MachineSnapshot> {
     this.pendingForced = force;
+    const startedAt = (this.startedAt = this.now());
     const pending = this.scan(force)
       .then(
         (snapshot) => {
           this.failed = false;
+          this.verifiedAt = startedAt;
+          this.lastScanMs = this.now() - startedAt;
           return snapshot;
         },
         (err: unknown) => {
           this.failed = true;
+          // Requests now scan for themselves.
+          this.renewAfter = -Infinity;
           throw err;
         },
       )
       .finally(() => {
+        // A failure also ends the lapse: `failed` makes requests wait.
+        this.lapsed = false;
         if (this.pending === pending) this.pending = null;
+        this.renew();
       });
     this.pending = pending;
     return pending;
