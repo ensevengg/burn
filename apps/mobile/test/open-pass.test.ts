@@ -289,8 +289,13 @@ test("a machine whose events failed can be asked again while its quota read is s
   await until(() => t.count(live) === 2);
   expect(live.waiting("quotas")).toBe(1);
   live.release("quotas");
-  expect((await first)[0]!.state).toBe("live");
-  expect(await second).toEqual(await first);
+  // The failure is told first; the newer answer is what stays.
+  expect((await first)[0]!.state).toBe("offline");
+  expect((await second)[0]!.state).toBe("live");
+  expect(t.pill.settled[live.id]).toBe("live");
+  expect(t.kv(`direct_unreachable_${live.id}`)).toBeNull();
+  expect(t.fx.native.query("select last_error from environments").get()).toEqual({ last_error: null });
+  expect(t.doneTooEarly).toEqual([]);
   t.close();
 });
 
