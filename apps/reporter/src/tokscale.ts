@@ -136,17 +136,32 @@ const versionProbes = new Map<string, Promise<string | null>>();
 const cachedRunners = new Map<string, Runner>();
 const runnerInFlight = new Map<string, Promise<Runner>>();
 
-export function spawnRunner(
+export async function spawnRunner(
   runner: Runner,
   args: string[],
   timeoutMs: number,
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<{ stdout: string; stderr: string }> {
+  const { chunks, stderr } = await spawnRunnerChunks(runner, args, timeoutMs, options);
+  // Decoded as a whole: a multibyte character may be split across chunks.
+  return { stdout: Buffer.concat(chunks).toString("utf8"), stderr };
+}
+
+/** `spawnRunner` with stdout left as the byte chunks the pipe delivered, for
+ * output large enough that joining and decoding it costs. */
+export function spawnRunnerChunks(
+  runner: Runner,
+  args: string[],
+  timeoutMs: number,
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
+): Promise<{ chunks: Buffer[]; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(runner.command, [...runner.prefix, ...args], {
       shell: false,
-      env: { ...process.env, NPM_CONFIG_YES: "true" },
+      env: { ...process.env, NPM_CONFIG_YES: "true", ...options.env },
+      ...(options.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
     });
-    let stdout = "";
+    const chunks: Buffer[] = [];
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
@@ -156,11 +171,10 @@ export function spawnRunner(
         ),
       );
     }, timeoutMs);
-    // Stream decoders hold a multibyte character split across pipe chunks;
+    // The stream decoder holds a multibyte character split across pipe chunks;
     // decoding each chunk alone turns both halves into U+FFFD.
-    child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => (stdout += chunk));
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -170,7 +184,7 @@ export function spawnRunner(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve({ stdout, stderr });
+      if (code === 0) resolve({ chunks, stderr });
       else
         reject(
           new TokscaleError(

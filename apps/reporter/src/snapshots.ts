@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
 import type { MachineEventInput, MachineQuotaInput } from "@burn/sync-api";
 import type { BurnConfig } from "./config";
-import { parseEventsJsonl, exportRowsToMachineInputs } from "./events";
+import { clientMatcher, EventRows, type ExporterOutput } from "./event-rows";
 import {
   exporterVersion,
   exporterCapabilities,
   assertExporterCapabilities,
   exporterFingerprint,
+  exporterSourceState,
+  SCAN_GROUPS_CAPABILITY,
   assertExporterMatchesPin,
   fetchEventsJsonl,
+  type GroupScan,
+  type SourceState,
 } from "./exporter";
 import { fetchUsage, tokscaleQuotaInputs } from "./tokscale";
 import { detectLocalProviders, type LocalProviders } from "./local-models";
@@ -47,6 +51,12 @@ export function snapshotDayDigests(snapshot: MachineSnapshot): [number, string][
   return days;
 }
 
+/** How long scans may keep reading only the tools whose files changed. Some
+ * inputs have no fingerprint: directories behind workspace labels, sidecar
+ * files with titles, Claude Desktop's cache. A full scan picks those up. */
+export const FULL_SCAN_MS = 10 * 60_000;
+/** A grouped scan that hangs still has to leave time for the full one. */
+const GROUP_SCAN_TIMEOUT_MS = 45_000;
 /** The first scan parses a machine's whole history, and tokscale saves none of
  * that work if it is killed: with a long history on a cold disk, a limit it
  * does not meet makes every retry start over. Later scans read its cache. */
@@ -54,12 +64,15 @@ const SCAN_TIMEOUTS = { first: 300_000, later: 90_000 };
 
 interface SnapshotDeps {
   now?: () => number;
-  scan?: (sinceMs: number) => Promise<string>;
+  /** Every row, or only those of some scan groups. */
+  scan?: (sinceMs: number, only?: GroupScan) => Promise<ExporterOutput>;
   check?: () => Promise<string | null>;
   ttlMs?: number;
   /** Exporter limits, shortened in tests. */
   scanTimeouts?: { first: number; later: number };
   fingerprint?: () => Promise<string | null>;
+  /** Fingerprints per scan group; without them every scan reads everything. */
+  sources?: () => Promise<SourceState | null>;
   /** Which providers are self-hosted; read before every scan, since harness
    * configs change without touching any transcript. */
   localProviders?: () => LocalProviders;
@@ -98,6 +111,10 @@ export class MachineSnapshots {
   private pending: Promise<MachineSnapshot> | null = null;
   private checkedAt = -Infinity;
   private sourceFingerprint: string | null = null;
+  /** What the latest snapshot's rows were read from, as it was before that
+   * read, and when all of them were last read together. */
+  private scanned: { sources: SourceState; signature: string; fullAt: number } | null = null;
+  private grouped = false;
   private refreshedAt = -Infinity;
   private warmers = 0;
   private warmIntervalMs = 0;
@@ -122,6 +139,7 @@ export class MachineSnapshots {
     string,
     { snapshot: MachineSnapshot; touchedAt: number }
   >();
+  private readonly rows = new EventRows();
   private readonly now: () => number;
   constructor(
     private readonly pin: string,
@@ -298,24 +316,56 @@ export class MachineSnapshots {
     this.pending = pending;
     return pending;
   }
+  /** The groups to read again when nothing else moved since the latest
+   * snapshot; null when it takes a full scan. */
+  private changedGroups(sources: SourceState | null, signature: string): GroupScan | null {
+    const last = this.scanned;
+    const sinceFull = last ? this.now() - last.fullAt : NaN;
+    if (
+      !sources || !last || !this.latest || this.failed ||
+      !(sinceFull >= 0 && sinceFull < FULL_SCAN_MS) ||
+      this.now() < this.latest.startedAtMs ||
+      signature !== last.signature ||
+      sources.common !== last.sources.common ||
+      sources.other !== last.sources.other ||
+      sources.groups.length !== last.sources.groups.length
+    )
+      return null;
+    const groups = [];
+    for (const [index, group] of sources.groups.entries()) {
+      const before = last.sources.groups[index]!;
+      if (group.name !== before.name || group.clients.join() !== before.clients.join()) return null;
+      if (group.fingerprint !== before.fingerprint) groups.push(group);
+    }
+    return groups.length > 0 ? { groups, common: sources.common } : null;
+  }
   private async scan(force: boolean): Promise<MachineSnapshot> {
     if (this.now() < this.checkedAt || this.now() - this.checkedAt >= 300_000) {
       const version = await (this.deps.check ?? exporterVersion)();
       if (version === null)
         throw new Error("burn-events exporter not found on this machine");
       assertExporterMatchesPin(version, this.pin);
-      if (!this.deps.check)
-        assertExporterCapabilities(await exporterCapabilities(), this.pin);
+      if (!this.deps.check) {
+        const capabilities = await exporterCapabilities();
+        assertExporterCapabilities(capabilities, this.pin);
+        this.grouped = capabilities?.capabilities.includes(SCAN_GROUPS_CAPABILITY) ?? false;
+      }
       this.checkedAt = this.now();
     }
     // Keep main's source fingerprint fast path behind the resumable snapshot
     // cache. Injected scans opt in explicitly so fixtures never probe a binary.
     const local = this.deps.localProviders?.();
-    const sourceFingerprint = this.deps.fingerprint
-      ? await this.deps.fingerprint()
-      : this.deps.scan ? null : await exporterFingerprint();
+    const signature = local?.signature ?? "";
+    const sources = this.deps.sources
+      ? await this.deps.sources()
+      : this.grouped && !this.deps.scan ? await exporterSourceState() : null;
+    const sourceFingerprint = sources
+      ? JSON.stringify(sources)
+      : this.deps.fingerprint
+        ? await this.deps.fingerprint()
+        : this.deps.scan ? null : await exporterFingerprint();
     // A provider changing sides rewrites its rows with no source change.
-    const fingerprint = sourceFingerprint === null ? null : `${sourceFingerprint}|${local?.signature ?? ""}`;
+    const fingerprint = sourceFingerprint === null ? null : `${sourceFingerprint}|${signature}`;
     if (!force && fingerprint !== null && fingerprint === this.sourceFingerprint && this.latest && this.now() >= this.latest.startedAtMs) {
       this.refreshedAt = this.now();
       this.history.set(this.latest.id, { snapshot: this.latest, touchedAt: this.now() });
@@ -323,18 +373,24 @@ export class MachineSnapshots {
     }
     const startedAtMs = this.now();
     const { first, later } = this.deps.scanTimeouts ?? SCAN_TIMEOUTS;
-    const rows = parseEventsJsonl(
-      await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, this.latest ? later : first)))(0),
-    );
-    const events = exportRowsToMachineInputs(rows, this.pin, local?.isLocal).sort(
-      (a, b) =>
-        a.occurredAtMs - b.occurredAtMs ||
-        a.client.localeCompare(b.client) ||
-        a.dedupKey.localeCompare(b.dedupKey),
-    );
-    const contentHash = createHash("sha256")
-      .update(JSON.stringify(events))
-      .digest("hex");
+    const fetch = this.deps.scan ??
+      ((since: number, only?: GroupScan) => fetchEventsJsonl(since, only ? GROUP_SCAN_TIMEOUT_MS : this.latest ? later : first, only));
+    let rows: Awaited<ReturnType<EventRows["read"]>> | null = null;
+    const only = force ? null : this.changedGroups(sources, signature);
+    if (only) {
+      try {
+        rows = await this.rows.read(
+          await fetch(0, only), this.pin, local?.isLocal, signature,
+          clientMatcher(only.groups.flatMap((group) => group.clients)),
+        );
+      } catch {
+        // Prices moved under it, the exporter was replaced, a row was bad. The
+        // full scan below settles it, and is the one to report a real failure.
+      }
+    }
+    const fullAt = rows ? this.scanned!.fullAt : startedAtMs;
+    rows ??= await this.rows.read(await fetch(0), this.pin, local?.isLocal, signature);
+    const { events, contentHash } = rows;
     const generatedAt = new Date(this.now()).toISOString();
     const snapshot = {
       id: `${startedAtMs.toString(36)}-${contentHash.slice(0, 16)}`,
@@ -346,6 +402,7 @@ export class MachineSnapshots {
     };
     this.refreshedAt = this.now();
     this.sourceFingerprint = fingerprint;
+    this.scanned = sources && { sources, signature, fullAt };
     this.latest = snapshot;
     this.history.set(snapshot.id, { snapshot, touchedAt: this.now() });
     while (this.history.size > 3) {
