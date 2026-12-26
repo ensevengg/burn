@@ -16,5 +16,5 @@ Setting burn up took a checkout or hand-picked binaries per machine, typing each
 
 - The first release needs the four signing secrets once (see the top of `release.yml`). Phones running a locally built copy must uninstall it before installing the released APK, because the keys differ.
 - The APK ships arm64-v8a only.
-- Release builds are shrunk (`plugins/with-lean-release.js`): R8 and resource shrinking, and no GIF/WebP decoders. The QR scanner's classes are kept whole. Names and line numbers are kept, so a stack trace from `adb logcat` reads without a mapping file. R8 only runs in release builds: after changing a native dependency, open every screen and the QR scanner in one.
+- Release builds are shrunk (`plugins/with-lean-release.js`): R8 and resource shrinking, and no GIF/WebP decoders. The QR scanner's classes are kept whole, on Play services' barcode engine instead of the bundled one. Names and line numbers are kept, so a stack trace from `adb logcat` reads without a mapping file. R8 only runs in release builds: after changing a native dependency, open every screen and the QR scanner in one.
 - `burn-events-v*` tags are retired; the exporter version still follows the tokscale pin and is reported by `/ping`.
