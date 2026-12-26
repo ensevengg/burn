@@ -25,6 +25,8 @@ const QUOTA_FOLLOW_UP_MS = 4_000;
 
 interface AppState {
   db: SQLiteDatabase | null;
+  /** The database opened (or failed to), so `mode` is the saved one. */
+  ready: boolean;
   mode: AppMode;
   reportingTimezone: string;
   enterDemo: () => Promise<void>;
@@ -66,6 +68,7 @@ const SyncStatusContext = createContext<SyncStatus | null>(null);
 export function AppProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [db, setDb] = useState<SQLiteDatabase | null>(null);
+  const [ready, setReady] = useState(false);
   const [mode, setMode] = useState<AppMode>("unconfigured");
   const [reportingTimezone, setTzState] = useState("Asia/Kolkata");
   const [pairing, setPairing] = useState<string | null>(null);
@@ -110,8 +113,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setDb(opened);
       setTzState(tz);
       setMode(currentMode);
+      setReady(true);
     })().catch((err: Error) => {
-      if (active) patchStatus({ syncError: err.message });
+      if (!active) return;
+      patchStatus({ syncError: err.message });
+      setReady(true);
     });
     return () => { active = false; };
   }, [patchStatus]);
@@ -231,7 +237,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       invalidate();
     };
     return {
-      db, mode, reportingTimezone, sync, pairing, setPairing,
+      db, ready, mode, reportingTimezone, sync, pairing, setPairing,
       async enterDemo() {
         if (!db) return;
         await prepareReset();
@@ -294,7 +300,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         invalidate();
       },
     };
-  }, [db, mode, reportingTimezone, pairing, sync, stop, cancelActive, pull, refresh, queryClient, patchStatus]);
+  }, [db, ready, mode, reportingTimezone, pairing, sync, stop, cancelActive, pull, refresh, queryClient, patchStatus]);
 
   return <AppContext.Provider value={value}>
     <SyncStatusContext.Provider value={status}>{children}</SyncStatusContext.Provider>
