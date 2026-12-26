@@ -204,6 +204,13 @@ async function resolveRunner(pin: string): Promise<Runner> {
   runnerInFlight.set(pin, scan);
   return scan;
 }
+/** Find the tokscale CLI ahead of the first quota request, which otherwise
+ * waits for `bun x` to download it. Runs `--version` only, so no provider is
+ * asked anything. A failure (offline) is silent: requests look again. */
+export function prepareTokscale(pin: string): void {
+  resolveRunner(pin).catch(() => {});
+}
+
 async function findRunner(pin: string): Promise<Runner> {
   const candidates: Runner[] = [
     { command: "bun", prefix: ["x", `tokscale@${pin}`] },

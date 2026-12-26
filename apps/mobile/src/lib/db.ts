@@ -6,7 +6,6 @@
  */
 import * as SQLite from "expo-sqlite";
 import { withWriteLock } from "./writelock";
-import { invalidateEventCache } from "../data/repository";
 
 export type { SQLiteDatabase } from "expo-sqlite";
 
@@ -66,6 +65,16 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
         );
         create index if not exists usage_events_occurred_idx on usage_events (occurred_at_ms);
         create index if not exists usage_events_session_idx on usage_events (environment_id, session_id);
+        -- A row that moves to another UTC day also changes the day it leaves, which
+        -- the page that moved it never names. That day's digest no longer proves what
+        -- the phone holds (forgetProof in direct.ts covers the days a page does name).
+        create trigger if not exists usage_events_left_day
+          after update of occurred_at_ms on usage_events
+          when old.occurred_at_ms / 86400000 <> new.occurred_at_ms / 86400000
+        begin
+          update kv set value = json_remove(value, '$."' || (old.occurred_at_ms / 86400000) || '"')
+          where key = 'direct_digests_' || old.environment_id;
+        end;
         create table if not exists quota_snapshots (
           row_key text primary key,
           environment_id text,
@@ -171,12 +180,7 @@ export async function kvSet(db: SQLite.SQLiteDatabase, key: string, value: strin
  * callers set `mode` explicitly after a reset.
  */
 export function resetDb(db: SQLite.SQLiteDatabase): Promise<void> {
-  // Eviction happens inside the writer, right after the deletes commit: no
-  // pre-reset read result may survive in the shared event cache.
-  return withWriteLock(async () => {
-    await wipeForReseed(db);
-    invalidateEventCache(db);
-  });
+  return withWriteLock(() => wipeForReseed(db));
 }
 
 /** Same deletes as resetDb, for callers already holding the write lock. */

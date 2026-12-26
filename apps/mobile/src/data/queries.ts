@@ -69,22 +69,23 @@ function useDbQuery<T>(
   return useQuery(queryOptions);
 }
 
-/** Historical peak bucket for the granularity — the fixed Y ceiling (user direction). */
-export function useGranularityMaxQuery(granularity: Granularity, metric: "cost" | "tokens" = "tokens", enabled = true) {
+/** Historical peak bucket for the granularity — the fixed Y ceiling (user direction).
+ * Like the overview, it carries both metrics: the Cost/Tokens toggle reads nothing. */
+export function useGranularityMaxQuery(granularity: Granularity, enabled = true) {
   const { reportingTimezone } = useApp();
   return useDbQuery(
-    ["granularity-max", reportingTimezone, granularity, metric],
-    (db, signal) => queryGranularityMax(db, reportingTimezone, granularity, metric, signal),
+    ["granularity-max", reportingTimezone, granularity],
+    (db, signal) => queryGranularityMax(db, reportingTimezone, granularity, signal),
     { keepPrevious: true, enabled },
   );
 }
 
 /** The restructured dashboard's single source: totals, sessions, series, client shares, cache savings. */
-export function useWindowOverviewQuery(days: UsageWindowDays, metric: "cost" | "tokens", granularity: Granularity) {
+export function useWindowOverviewQuery(days: UsageWindowDays, granularity: Granularity) {
   const { reportingTimezone } = useApp();
   return useDbQuery(
-    ["window-overview", reportingTimezone, days, metric, granularity],
-    (db, signal) => queryWindowOverview(db, reportingTimezone, days, metric, granularity, signal),
+    ["window-overview", reportingTimezone, days, granularity],
+    (db, signal) => queryWindowOverview(db, reportingTimezone, days, granularity, signal),
     { keepPrevious: true },
   );
 }

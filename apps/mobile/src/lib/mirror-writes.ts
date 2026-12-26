@@ -39,27 +39,107 @@ const columns = [
   "parser_version",
 ];
 const contentColumns = columns.slice(1);
+
+/** Rows per statement, and so between two cancellation checks. */
+const JSON_BATCH = 250;
+/** 32 × 28 bindings stays below the classic 999-parameter SQLite limit. */
+const COLUMN_BATCH = 32;
+
+type RowValues = ReturnType<typeof eventBindings>;
+
+interface PreparedBatch {
+  eventIds: string[];
+  /** The rows as one JSON array of arrays, or null when JSON could store
+   * something other than binding each value does. */
+  json: string | null;
+  rows: RowValues[];
+}
+
+/** Rows ready to write: ids hashed and values serialized, in page order. */
+export interface PreparedEvents {
+  environmentId: string;
+  batches: PreparedBatch[];
+}
+
+/** U+0000 and lone surrogates, as JSON.stringify escapes them. SQLite decodes
+ * those escapes into bytes a bound string would not produce. (An escaped
+ * backslash can match too, which only costs speed.) */
+const UNSAFE_ESCAPE = /\\u(?:0000|d[89a-f])/;
+
+/** SQLite's own text-to-double conversion may miss the last bit, and an
+ * integer past 2^53 is stored as whatever type its digits suggest. */
+function exactInJson(event: MachineEventInput): boolean {
+  return (
+    (event.durationMs === null || Number.isSafeInteger(event.durationMs)) &&
+    (event.sourceOffsetMinutes === null || Number.isSafeInteger(event.sourceOffsetMinutes))
+  );
+}
+
+/** Hashing and serializing need no database, so callers do this before taking
+ * the write lock and other mirror writers only wait for SQL. */
+export function preparePeerEvents(
+  environmentId: string,
+  slug: string,
+  events: MachineEventInput[],
+): PreparedEvents {
+  const batches: PreparedBatch[] = [];
+  for (let i = 0; i < events.length; i += JSON_BATCH) {
+    const batch = events.slice(i, i + JSON_BATCH);
+    const eventIds = batch.map((event) => liveEventId(slug, event.client, event.dedupKey));
+    const rows = batch.map((event, n) =>
+      eventBindings({ ...event, eventId: eventIds[n]!, environmentId }),
+    );
+    const json = batch.every(exactInJson) ? JSON.stringify(rows) : null;
+    const safe = json !== null && !UNSAFE_ESCAPE.test(json);
+    batches.push({ eventIds, json: safe ? json : null, rows });
+  }
+  return { environmentId, batches };
+}
+
+const upsert = (source: string) => `
+  insert into usage_events (${columns.join(",")}) ${source}
+  on conflict(event_id) do update set ${contentColumns.map((c) => `${c}=excluded.${c}`).join(",")}
+  where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
+/** Every value crosses the native bridge on its own when bound, which costs a
+ * phone more than the insert itself. `where true` keeps SQLite from reading
+ * `on conflict` as a join constraint. */
+const upsertJson = upsert(
+  `select ${columns.map((_, i) => `value->>${i}`).join(",")} from json_each(?) where true`,
+);
+const upsertColumns = (rows: number) =>
+  upsert(`values ${Array(rows).fill(`(${Array(columns.length).fill("?").join(",")})`).join(",")}`);
+
 /** Caller owns transaction and write lock. Changed count excludes overlap
  * duplicates. Machine corrections replace existing content in place. During a
  * full reconciliation, `trackInserted` records rows whose event id is new. */
 export async function mergePeerEvents(
   db: SQLiteDatabase,
-  environmentId: string,
-  slug: string,
-  events: MachineEventInput[],
+  { environmentId, batches }: PreparedEvents,
   assertActive: () => void,
   trackInserted = false,
 ): Promise<number> {
-  return writeEvents(
-    db,
-    events.map((event) => ({
-      ...event,
-      eventId: liveEventId(slug, event.client, event.dedupKey),
-      environmentId,
-    })),
-    assertActive,
-    trackInserted ? environmentId : null,
-  );
+  let changed = 0;
+  for (const { eventIds, json, rows } of batches) {
+    assertActive();
+    // Before the rows themselves, while the new ones are still missing.
+    if (trackInserted)
+      await db.runAsync(
+        `insert or ignore into reconcile_new_events (environment_id, event_id)
+         select ?, value from json_each(?)
+         where not exists (select 1 from usage_events where event_id = value)`,
+        [environmentId, JSON.stringify(eventIds)],
+      );
+    assertActive();
+    if (json !== null) changed += (await db.runAsync(upsertJson, [json])).changes;
+    else
+      for (let i = 0; i < rows.length; i += COLUMN_BATCH) {
+        assertActive();
+        const chunk = rows.slice(i, i + COLUMN_BATCH);
+        changed += (await db.runAsync(upsertColumns(chunk.length), chunk.flat())).changes;
+      }
+  }
+  assertActive();
+  return changed;
 }
 
 /** Caller owns transaction and write lock. The first page of a full
@@ -123,45 +203,67 @@ export async function dropSupersededEvents(
     "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
   ];
   const content = fields.join(", ");
+  const of = (alias: string) => fields.map((f) => `${alias}.${f}`).join(", ");
   const same = (a: string, b: string) => fields.map((f) => `${a}.${f} = ${b}.${f}`).join(" and ");
+  // A first sync tracks its whole history and has nothing older to retire.
+  // Reading every tracked row would cost more than one scan that finds out.
+  const tracked = await db.getFirstAsync<{ n: number }>(
+    "select count(*) as n from reconcile_new_events where environment_id = ?",
+    [environmentId],
+  );
+  if (
+    (tracked?.n ?? 0) > 5_000 &&
+    (await db.getFirstAsync(
+      "select 1 from usage_events where environment_id = ? and parser_version <> ? limit 1",
+      [environmentId, parserVersion],
+    )) === null
+  ) {
+    await forgetReconciliation(db, environmentId);
+    return 0;
+  }
+  // Starts from the inserted rows, usually few, and reads only their sessions:
+  // no other row can have a replacement. `cross join` pins that order, since
+  // the tables carry no statistics the planner could choose it by.
   // Within a content group, old rows sharing an inserted row's instant are
   // paired first (re-keys that keep their timestamp), then the rest in time
   // order (re-keys that shift every timestamp alike), so the compacted sibling
   // is the one kept whichever order the two events had.
   const result = await db.runAsync(
-    `with inserted as (
-       select u.event_id, u.occurred_at_ms, ${fields.map((f) => `u.${f}`).join(", ")}
+    `with inserted as materialized (
+       select u.occurred_at_ms, ${of("u")}
        from reconcile_new_events as tracked
-       join usage_events as u on u.event_id = tracked.event_id
+       cross join usage_events as u on u.event_id = tracked.event_id
        where tracked.environment_id = ?1 and u.environment_id = ?1 and u.parser_version = ?2
      ),
-     candidates as (
-       select old.event_id, old.occurred_at_ms, ${fields.map((f) => `old.${f}`).join(", ")},
-         exists (
-           select 1 from inserted
-           where ${same("inserted", "old")} and inserted.occurred_at_ms = old.occurred_at_ms
-         ) as same_instant
-       from usage_events as old
-       where old.environment_id = ?1 and old.parser_version <> ?2
-         and exists (
-           select 1 from reconcile_sessions as reported
-           where reported.environment_id = ?1
-             and reported.client = old.client
-             and reported.session_id = old.session_id)
+     sessions as materialized (
+       select client, session_id
+       from (select distinct client, session_id from inserted) as i
+       where exists (
+         select 1 from reconcile_sessions as reported
+         where reported.environment_id = ?1
+           and reported.client = i.client
+           and reported.session_id = i.session_id)
+     ),
+     replacements as materialized (
+       select ${content}, count(*) as available from inserted group by ${content}
      ),
      stale as (
-       select event_id, ${content},
+       select old.rowid as row, replacements.available,
          row_number() over (
-           partition by ${content}
-           order by same_instant desc, occurred_at_ms, event_id) as nth
-       from candidates
-     ),
-     replacements as (
-       select ${content}, count(*) as available from inserted group by ${content}
+           partition by ${of("old")}
+           order by exists (
+             select 1 from inserted
+             where ${same("inserted", "old")} and inserted.occurred_at_ms = old.occurred_at_ms
+           ) desc, old.occurred_at_ms, old.event_id) as nth
+       from sessions
+       cross join usage_events as old
+         on old.environment_id = ?1
+           and old.session_id = sessions.session_id
+           and old.client = sessions.client
+       cross join replacements on ${same("replacements", "old")}
+       where old.parser_version <> ?2
      )
-     delete from usage_events where event_id in (
-       select stale.event_id from stale join replacements using (${content})
-       where stale.nth <= replacements.available)`,
+     delete from usage_events where rowid in (select row from stale where nth <= available)`,
     [environmentId, parserVersion],
   );
   await forgetReconciliation(db, environmentId);
@@ -199,56 +301,6 @@ function eventBindings(e: UsageEvent) {
     e.modelAttributionConflicted ? 1 : 0,
     e.parserVersion,
   ];
-}
-
-async function writeEvents(
-  db: SQLiteDatabase,
-  events: UsageEvent[],
-  assertActive: () => void,
-  trackInsertedFor: string | null = null,
-): Promise<number> {
-  let changed = 0;
-  // Which ids already exist is asked once per 500 rows, not once per insert
-  // batch: a reconciliation of unchanged history is mostly these lookups.
-  let known: Set<string> | null = null;
-  if (trackInsertedFor !== null) {
-    known = new Set();
-    for (let i = 0; i < events.length; i += 500) {
-      assertActive();
-      const ids = events.slice(i, i + 500).map((e) => e.eventId);
-      const rows = await db.getAllAsync<{ event_id: string }>(
-        `select event_id from usage_events where event_id in (${ids.map(() => "?").join(",")})`,
-        ids,
-      );
-      for (const row of rows) known.add(row.event_id);
-    }
-  }
-  // 32 × 28 bindings stays below the classic 999-parameter SQLite limit.
-  for (let i = 0; i < events.length; i += 32) {
-    assertActive();
-    const chunk = events.slice(i, i + 32);
-    const conflict = `
-      on conflict(event_id) do update set ${contentColumns
-        .map((c) => `${c}=excluded.${c}`)
-        .join(",")}
-      where (${contentColumns.join(",")}) is not (${contentColumns.map((c) => `excluded.${c}`).join(",")})`;
-    const result = await db.runAsync(
-      `insert into usage_events (${columns.join(",")})
-      values ${chunk.map(() => `(${Array(columns.length).fill("?").join(",")})`).join(",")}${conflict}`,
-      chunk.flatMap(eventBindings),
-    );
-    changed += result.changes;
-    const seen = known;
-    const inserted = seen === null ? [] : chunk.filter((e) => !seen.has(e.eventId));
-    if (inserted.length > 0)
-      await db.runAsync(
-        `insert or ignore into reconcile_new_events (environment_id, event_id)
-         values ${inserted.map(() => "(?, ?)").join(",")}`,
-        inserted.flatMap((e) => [trackInsertedFor, e.eventId]),
-      );
-  }
-  assertActive();
-  return changed;
 }
 
 /** Last success survives failed attempts; stale responses never replace newer

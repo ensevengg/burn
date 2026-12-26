@@ -41,6 +41,48 @@ describe("sha256HexUtf8", () => {
       expect(sha256HexUtf8(input)).toBe(createHash("sha256").update(input, "utf8").digest("hex"));
     }
   });
+
+  test("ASCII of every length up to four blocks, and long strings, match node:crypto", () => {
+    // Includes 55, 56, 63, 64, 65, 119 and 120, where the padding moves.
+    const lengths = [...Array.from({ length: 257 }, (_, i) => i), 4_095, 65_537, 300_000];
+    for (const length of lengths) {
+      const input = String.fromCharCode(...Array.from({ length: 128 }, (_, i) => (i * 37 + length) & 127))
+        .repeat(Math.ceil(length / 128))
+        .slice(0, length);
+      expect(sha256HexUtf8(input)).toBe(createHash("sha256").update(input, "utf8").digest("hex"));
+    }
+  });
+
+  test("one non-ASCII character at any position of a boundary-length string matches node:crypto", () => {
+    for (const length of [55, 56, 63, 64, 65, 119, 120])
+      for (const char of ["\u007f", "\u0080", "\u00e9", "\u07ff", "\u0800", "\uffff", "\ud83d\ude80"])
+        for (const at of [0, 1, length >> 1, length - 1]) {
+          const input = "a".repeat(at) + char + "b".repeat(length - at - 1);
+          expect(sha256HexUtf8(input)).toBe(createHash("sha256").update(input, "utf8").digest("hex"));
+        }
+  });
+
+  test("lone surrogates keep the ids already stored: encoded as three bytes, not U+FFFD", () => {
+    const threeBytes = (code: number) => [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63)];
+    const cases: [string, number[]][] = [
+      ["\ud83d", threeBytes(0xd83d)],
+      ["\ude80", threeBytes(0xde80)],
+      ["a\ud83db", [97, ...threeBytes(0xd83d), 98]],
+      ["\ude80\ud83d", [...threeBytes(0xde80), ...threeBytes(0xd83d)]],
+    ];
+    for (const [input, bytes] of cases)
+      expect(sha256HexUtf8(input)).toBe(createHash("sha256").update(Uint8Array.from(bytes)).digest("hex"));
+  });
+
+  test("a digest does not depend on what was hashed before it", () => {
+    const inputs = ["", "short", "x".repeat(64), "y".repeat(500), "caf\u00e9", "z".repeat(56)];
+    const alone = new Map(inputs.map((s) => [s, createHash("sha256").update(s, "utf8").digest("hex")]));
+    for (const first of inputs)
+      for (const second of inputs) {
+        sha256HexUtf8(first);
+        expect(sha256HexUtf8(second)).toBe(alone.get(second)!);
+      }
+  });
 });
 
 describe("liveEventId", () => {
