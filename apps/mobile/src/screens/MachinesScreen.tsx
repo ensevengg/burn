@@ -59,7 +59,7 @@ export function MachinesScreen() {
   return (
     <Screen title="Machines" trailing={trailing}>
       {machines.data !== undefined && machines.data.length === 0 ? (
-        <Empty message="Tap + and scan the QR code burn shows on your machine." />
+        <Empty message="Tap + to add a machine." />
       ) : (
         <>
           <SectionTitle trailing={`${machines.data?.length ?? 0} reporters`}>Environments</SectionTitle>
@@ -95,9 +95,9 @@ function describe(
 ): { text: string; tone: "ok" | "muted" | "warn" } {
   if (demo) return { text: `Demo machine · last report ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
   if (live === undefined) return { text: `Not checked yet · last contact ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
-  if (live.state === "offline") return { text: `Unreachable · showing cached history · seen ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
+  if (live.state === "offline") return { text: `Unreachable · seen ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
   if (live.state === "skipped") return { text: "Endpoint answered as a different machine", tone: "warn" };
-  if (live.state === "error") return { text: "Pull failed · showing cached history", tone: "warn" };
+  if (live.state === "error") return { text: "Pull failed", tone: "warn" };
   if (live.quotaError) return { text: "Live · quota refresh failed", tone: "warn" };
   if (live.metricsError) return { text: "Live · health refresh failed", tone: "warn" };
   const events = live.pulledEvents > 0 ? `+${live.pulledEvents.toLocaleString("en")} events` : "no new events";
@@ -275,7 +275,7 @@ function AddMachine({
       (text) => {
         if (text === null) return;
         const scanned = parsePairingCode(text);
-        if (scanned === null) setError("That QR code is not a burn machine. Scan the code burn-report prints.");
+        if (scanned === null) setError("Not a burn QR code. Scan the one burn-report prints.");
         else add(scanned, true);
       },
       (err: Error) => setError(err.message),
@@ -290,8 +290,7 @@ function AddMachine({
       {added.length === 0 ? (
         <>
           <Text style={[type.muted, { color: C.muted, marginTop: 6, lineHeight: 18 }]}>
-            Install burn on the machine; it starts with the machine and shows a QR code. Already installed? Run
-            burn-report pair.
+            Install burn, then scan the QR code it shows. Already installed? Run burn-report pair.
           </Text>
           <Text selectable style={[styles.command, { color: C.text, backgroundColor: C.panelAlt, borderColor: C.border }]}>
             {`# Linux, macOS, WSL\n${INSTALL_COMMANDS.unix}\n\n# Windows (PowerShell)\n${INSTALL_COMMANDS.windows}`}
