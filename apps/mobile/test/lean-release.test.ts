@@ -18,13 +18,15 @@ test("release builds shrink, whatever the template sets", async () => {
     modRequest: {},
     modResults: [
       { type: "property", key: "hermesEnabled", value: "true" },
-      { type: "property", key: "android.enableMinifyInReleaseBuilds", value: "false" },
+      { type: "property", key: "expo.gif.enabled", value: "true" },
     ],
   });
   expect(modResults.map((item) => `${item.key}=${item.value}`)).toEqual([
     "hermesEnabled=true",
     "android.enableMinifyInReleaseBuilds=true",
     "android.enableShrinkResourcesInReleaseBuilds=true",
+    "expo.gif.enabled=false",
+    "expo.webp.enabled=false",
   ]);
 });
 

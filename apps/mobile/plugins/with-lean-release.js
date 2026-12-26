@@ -1,9 +1,12 @@
 const { withAppBuildGradle, withGradleProperties } = require("expo/config-plugins");
 
-// Expo's template ships release builds unshrunk. R8 and resource shrinking only touch release builds.
+// Expo's template ships release builds unshrunk and with Android codecs burn
+// never uses. R8 and resource shrinking only touch release builds.
 const PROPERTIES = {
   "android.enableMinifyInReleaseBuilds": "true",
   "android.enableShrinkResourcesInReleaseBuilds": "true",
+  "expo.gif.enabled": "false",
+  "expo.webp.enabled": "false",
 };
 
 // expo-camera bundles ML Kit's own barcode engine (a 5 MB library and its
