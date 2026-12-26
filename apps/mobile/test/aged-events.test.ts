@@ -5,6 +5,7 @@ import { httpLiveApiFor, liveEventId } from "@burn/sync-api";
 import { configSchema } from "../../reporter/src/config";
 import { createLiveFetch } from "../../reporter/src/serve";
 import { MachineSnapshots } from "../../reporter/src/snapshots";
+import type { SystemMetricHistory } from "../../reporter/src/system-metrics";
 import { addDirectMachine, cancelDirectPull, followUpDirectPull, pullDirectFromMachines, type DirectPullOptions } from "../src/lib/direct";
 import { advanceSyncGeneration, subscribePullProgress } from "../src/lib/sync-state";
 import { mirrorFixture } from "./mirror-fixture";
@@ -39,7 +40,9 @@ async function world(options: { oldReporter?: boolean } = {}) {
   // Long enough that the timer never fires within a test: only requests scan.
   cleanups.push(snapshots.keepWarm(31_000));
   await snapshots.get();
-  const handler = createLiveFetch({ config, snapshots, now: () => state.clock, usage: async () => [] });
+  // Without its own metrics, every pull would sample this computer (~120 ms).
+  const metrics = { since: async () => [] } as unknown as SystemMetricHistory;
+  const handler = createLiveFetch({ config, snapshots, metrics, now: () => state.clock, usage: async () => [] });
   const fetchImpl = (async (url: string, init: RequestInit = {}) => {
     if (state.offline) throw new Error("connection dropped");
     const { pathname, search } = new URL(url);
