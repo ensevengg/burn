@@ -7,7 +7,7 @@ import type { EnvironmentRow } from "../data/repository";
 import { formatRelative } from "../lib/format";
 import { humanize } from "../lib/labels";
 import { useApp, useSyncStatus } from "../lib/app-context";
-import type { DirectPullStatus, DiscoveredMachine } from "../lib/direct";
+import { SameNameError, type AddedMachine, type DirectPullStatus, type DiscoveredMachine } from "../lib/direct";
 import { useTheme } from "../lib/theme-context";
 import { useNow } from "../lib/use-now";
 import { confirmDestructive } from "../lib/confirm-destructive";
@@ -211,8 +211,9 @@ function MachineCard({ machine }: { machine: EnvironmentRow }) {
 
 /**
  * Adding a machine = its tailnet endpoint, usually from the QR code the
- * installer (or `burn-report pair`) prints. The ping validates it and the
- * slug dedupes it. After an add the sheet stays open on the machines it can
+ * installer (or `burn-report pair`) prints. The ping validates it and says
+ * which installation it is; when another machine has its name, the owner says
+ * whether it is the same one (ADR 0007). After an add the sheet stays open on the machines it can
  * see, so the rest of the tailnet is one tap each.
  */
 function AddMachine({
@@ -222,7 +223,7 @@ function AddMachine({
   initialUrl,
 }: {
   onDone: () => void;
-  addMachine: (url: string) => Promise<{ slug: string; displayName: string }>;
+  addMachine: (url: string, as?: string) => Promise<AddedMachine>;
   discover: (onFound: (machines: DiscoveredMachine[]) => void) => Promise<DiscoveredMachine[]>;
   initialUrl: string | null;
 }) {
@@ -230,6 +231,7 @@ function AddMachine({
   const [url, setUrl] = useState(initialUrl ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [clash, setClash] = useState<{ error: SameNameError; answer: (as: string) => void } | null>(null);
   const [added, setAdded] = useState<string[]>([]);
   const valid = url.trim().length > 0;
   // Machines already registered can see the rest of the tailnet; offer those
@@ -248,24 +250,29 @@ function AddMachine({
     return () => { alive.current = false; search.close(); };
   }, [search]);
 
-  const add = (target: string, closeIfAlone: boolean) => {
+  const add = (target: string, closeIfAlone: boolean, as?: string) => {
     if (busy) return;
     setBusy(true);
     setError(null);
-    void addMachine(target)
+    void addMachine(target, as)
       .then(
         (machine) => {
           if (!alive.current) return;
+          setClash(null);
           setAdded((current) => [...current, machine.displayName]);
           setUrl("");
-          search.registered(machine.slug);
+          search.registered(machine);
           // The new machine may see others. The add is done either way, so
           // the sheet stays usable meanwhile, and closes only if nobody uses it.
           void search.search().then((nothingFound) => {
             if (closeIfAlone && nothingFound && alive.current && typed.current === "") onDone();
           });
         },
-        (err: Error) => { if (alive.current) setError(err.message); },
+        (err: Error) => {
+          if (!alive.current) return;
+          if (err instanceof SameNameError) setClash({ error: err, answer: (choice) => add(target, closeIfAlone, choice) });
+          else setError(err.message);
+        },
       )
       .finally(() => alive.current && setBusy(false));
   };
@@ -283,6 +290,34 @@ function AddMachine({
       (err: Error) => setError(err.message),
     );
   };
+
+  if (clash !== null) {
+    const { displayName, machines, canAddAsNew } = clash.error;
+    return (
+      <View>
+        <Text style={[type.title, { color: C.text, fontSize: 24 }]}>{`You already have "${displayName}"`}</Text>
+        <Text style={[type.muted, { color: C.muted, marginTop: 6, lineHeight: 18 }]}>
+          {canAddAsNew
+            ? "Is this the same machine, reinstalled or at a new address?"
+            : "Is this the same machine at a new address? If it is another one, update burn on it first."}
+        </Text>
+        {machines.map((machine) => (
+          <Button
+            key={machine.id}
+            label={machines.length === 1 ? "Same machine" : `Same as ${machine.displayName}`}
+            disabled={busy}
+            onPress={() => clash.answer(machine.id)}
+            style={styles.answer}
+          />
+        ))}
+        {canAddAsNew && (
+          <Button label="Different machine" disabled={busy} onPress={() => clash.answer("new")} style={styles.answer} />
+        )}
+        <Button label="Cancel" variant="ghost" disabled={busy} onPress={() => { setClash(null); setError(null); }} style={styles.answer} />
+        {error !== null && <Text style={{ color: C.err, marginTop: 8 }}>{error}</Text>}
+      </View>
+    );
+  }
 
   return (
     <View>
@@ -316,7 +351,7 @@ function AddMachine({
         <View style={{ marginTop: spacing.m }}>
           <Text style={[type.muted, { color: C.muted }]}>Also on your tailnet</Text>
           {found.map((machine) => (
-            <View key={machine.slug} style={styles.foundRow}>
+            <View key={machine.url} style={styles.foundRow}>
               <View style={{ flex: 1 }}>
                 <Text style={[type.body, { color: C.text, fontWeight: "600" }]} numberOfLines={1}>
                   {machine.displayName}
@@ -355,6 +390,7 @@ function AddMachine({
 
 const styles = StyleSheet.create({
   foundRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, marginTop: spacing.s },
+  answer: { marginTop: spacing.m, paddingVertical: 13 },
   foundAdd: { paddingVertical: 7, paddingHorizontal: 16 },
   typeRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, marginTop: spacing.m },
   typeAdd: { paddingVertical: 12, paddingHorizontal: 18 },

@@ -1,10 +1,10 @@
 /** First-run setup: identity defaults, tailnet detection, rebinding, services. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseLivePing } from "@burn/sync-api";
-import { configPath, configSchema, defaultIdentity, loadConfig, loadOrInitConfig } from "../src/config";
+import { configPath, configSchema, defaultIdentity, installId, installIdPath, loadConfig, loadOrInitConfig } from "../src/config";
 import { runInit } from "../src/commands";
 import { hasLocalAddress, startLiveServer, superviseLiveServer, tailnetAddress } from "../src/serve";
 import { daemonCommand, systemdUnit } from "../src/service";
@@ -51,6 +51,23 @@ describe("identity defaults", () => {
     expect(loadConfig().environmentSlug).toMatch(/^[a-z0-9][a-z0-9-]*$/);
     runInit(new Map([["slug", "test-box"], ["name", "Test Box"], ["tz", "Europe/Berlin"]]));
     expect(loadConfig()).toMatchObject({ environmentSlug: "test-box", environmentName: "Test Box", reportingTimezone: "Europe/Berlin" });
+  });
+
+  test("an installation keeps one permanent id", async () => {
+    // Commands and the daemon starting together agree on it.
+    const script = `import { installId } from ${JSON.stringify(join(import.meta.dir, "../src/config.ts"))}; console.log(installId());`;
+    const ids = await Promise.all(Array.from({ length: 6 }, () =>
+      new Response(Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, BURN_CONFIG_DIR: dir } }).stdout).text()));
+    expect(new Set(ids.map((id) => id.trim()))).toEqual(new Set([installId()!]));
+    expect(installId()).toMatch(/^[0-9a-f-]{36}$/);
+    expect(readdirSync(dir)).toEqual(["install-id"]);
+    // Renaming the machine does not change it.
+    const before = installId();
+    runInit(new Map([["slug", "renamed"]]));
+    expect(installId()).toBe(before);
+    // An unreadable one means no id, never a new one at every start.
+    writeFileSync(installIdPath(), "");
+    expect(installId()).toBeNull();
   });
 
   test("the daemon creates a config on first run and never replaces one", () => {
@@ -395,6 +412,28 @@ describe("peer discovery (ADR 0005)", () => {
     } finally {
       peer.stop(true);
       outside.stop(true);
+    }
+  });
+
+  test("two machines with one name are both listed; one on two ports is listed once", async () => {
+    const { PeerDirectory } = await import("../src/peers");
+    const { startLiveServer } = await import("../src/serve");
+    const start = (installId: string | null) => startLiveServer(config, { bind: "127.0.0.1", port: 0, deps: { ...deps, installId }, peerDiscovery: false });
+    const [one, two] = [await start("one"), await start("two")];
+    const targets: Record<string, string> = {
+      "100.64.0.2:8787": one.url, "100.64.0.2:8788": one.url, "100.64.0.3:8787": two.url,
+    };
+    try {
+      const directory = new PeerDirectory(8787, {
+        listPeers: async () => ["100.64.0.2", "100.64.0.3"],
+        fetchImpl: ((input: string, init?: RequestInit) => fetch(`${targets[new URL(input).host] ?? "http://127.0.0.1:1"}/ping`, init)) as typeof fetch,
+      });
+      expect((await directory.list()).map((peer) => [peer.url, peer.installId])).toEqual([
+        ["http://100.64.0.2:8787", "one"], ["http://100.64.0.3:8787", "two"],
+      ]);
+    } finally {
+      one.stop();
+      two.stop();
     }
   });
 

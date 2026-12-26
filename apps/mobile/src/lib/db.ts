@@ -30,7 +30,11 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
           last_heartbeat_at text,
           last_success_at text,
           last_error text,
-          live_endpoint text
+          live_endpoint text,
+          -- Which installation this row is, and the slug it reports now
+          -- (packages/sync-api keys.ts); null until a reporter says.
+          install_id text,
+          reported_slug text
         );
         create table if not exists usage_events (
           event_id text primary key,
@@ -145,6 +149,13 @@ export function openDb(): Promise<SQLite.SQLiteDatabase> {
         await db.execAsync("alter table environments add column live_endpoint text");
       } catch {
         /* column already exists */
+      }
+      for (const column of ["install_id", "reported_slug"]) {
+        try {
+          await db.execAsync(`alter table environments add column ${column} text`);
+        } catch {
+          /* column already exists */
+        }
       }
       try {
         await db.execAsync("alter table machine_metrics add column ram_temp_c real");

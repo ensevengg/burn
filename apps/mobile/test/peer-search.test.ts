@@ -97,15 +97,15 @@ test("a registered machine leaves the list and an older search cannot bring it b
   const { search, runs, last } = manual();
   const first = search.search();
   runs[0]!.found("a", "b");
-  search.registered("a");
+  search.registered({ slug: "a" });
   const second = search.search();
   expect(last()).toEqual([["b"], true]);
   runs[0]!.found("a", "c");
   runs[0]!.end();
   expect(await first).toBe(false);
   expect(last()).toEqual([["c", "b"], true]);
-  search.registered("b");
-  search.registered("c");
+  search.registered({ slug: "b" });
+  search.registered({ slug: "c" });
   runs[1]!.end();
   expect(await second).toBe(true);
   expect(last()).toEqual([[], false]);

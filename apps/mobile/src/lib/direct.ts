@@ -24,7 +24,9 @@ import {
   httpLiveApiFor,
   validateLiveApi,
   LiveError,
+  sameInstallation,
   type LiveApi,
+  type LivePing,
   type MachineQuotaInput,
 } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
@@ -41,6 +43,10 @@ export interface DirectMachine {
   addedAt: string;
   lastPingAt: string | null;
   lastError: string | null;
+  /** Permanent id of the installation, once its reporter has sent one. */
+  installId: string | null;
+  /** The slug it reports now; `slug` is this phone's own, fixed when added. */
+  reportedSlug: string;
 }
 
 export interface DirectPullStatus {
@@ -314,7 +320,12 @@ export async function listDirectMachines(
     added_at: string;
     last_ping_at: string | null;
     last_error: string | null;
-  }>("select * from direct_machines order by added_at");
+    install_id: string | null;
+    reported_slug: string | null;
+  }>(
+    `select m.*, e.install_id, e.reported_slug from direct_machines m
+       left join environments e on e.id = m.id order by m.added_at`,
+  );
   return rows.map((r) => ({
     id: r.id,
     slug: r.slug,
@@ -323,6 +334,8 @@ export async function listDirectMachines(
     addedAt: r.added_at,
     lastPingAt: r.last_ping_at,
     lastError: r.last_error,
+    installId: r.install_id,
+    reportedSlug: r.reported_slug ?? r.slug,
   }));
 }
 
@@ -353,6 +366,7 @@ export function normalizeMachineUrl(raw: string): string {
 export interface DiscoveredMachine {
   url: string;
   slug: string;
+  installId?: string;
   displayName: string;
   osKind: string;
 }
@@ -373,7 +387,10 @@ export async function discoverPeerMachines(
   } = {},
 ): Promise<DiscoveredMachine[]> {
   const registered = await listDirectMachines(db);
-  const known = new Set(registered.map((machine) => machine.slug));
+  const known: { slug: string; installId?: string | null }[] = registered.map((machine) => ({
+    slug: machine.reportedSlug,
+    installId: machine.installId,
+  }));
   const found: DiscoveredMachine[] = [];
   await Promise.all(
     registered.map(async (machine) => {
@@ -392,8 +409,8 @@ export async function discoverPeerMachines(
       }
       const fresh: DiscoveredMachine[] = [];
       for (const peer of peers) {
-        if (known.has(peer.slug)) continue;
-        known.add(peer.slug);
+        if (known.some((machine) => sameInstallation(machine, peer))) continue;
+        known.push(peer);
         fresh.push(peer);
       }
       if (fresh.length === 0) return;
@@ -405,10 +422,85 @@ export async function discoverPeerMachines(
   return found;
 }
 
+interface KnownMachine {
+  id: string;
+  slug: string;
+  display_name: string;
+  install_id: string | null;
+  reported: string;
+  /** Null for cached history whose machine is not registered. */
+  base_url: string | null;
+}
+
+function knownMachines(db: SQLiteDatabase): Promise<KnownMachine[]> {
+  return db.getAllAsync<KnownMachine>(
+    `select e.id, e.slug, e.display_name, e.install_id, coalesce(e.reported_slug, e.slug) as reported, m.base_url
+       from environments e left join direct_machines m on m.id = e.id order by e.slug`,
+  );
+}
+
+/** The first of `base`, `base` 2, `base` 3… that is not taken. */
+function firstFree(base: string, taken: string[], nth: (n: number) => string): string {
+  let name = base;
+  for (let n = 2; taken.includes(name); n++) name = nth(n);
+  return name;
+}
+
+/** The name to show: the machine's own, numbered when another installation
+ * reporting the same slug already shows it. */
+function shownName(ping: LivePing, others: KnownMachine[]): string {
+  const namesakes = others.filter((other) => other.reported === ping.slug).map((other) => other.display_name);
+  return firstFree(ping.displayName, namesakes, (n) => `${ping.displayName} (${n})`);
+}
+
+/** Caller owns the transaction. A pulled machine's first permanent id is taken
+ * on trust, as its slug was before; afterwards the id is what counts, so a
+ * machine renamed with `burn-report init` keeps its history. */
+async function noteIdentity(db: SQLiteDatabase, machine: DirectMachine, ping: LivePing): Promise<void> {
+  if (!ping.installId) return;
+  const known = await knownMachines(db);
+  const twin = known.find((other) => other.id !== machine.id && other.install_id === ping.installId);
+  if (twin)
+    throw new LiveError(`This is the same machine as "${twin.display_name}". Remove one of the two.`);
+  await db.runAsync("update environments set install_id=? where id=? and install_id is null", [
+    ping.installId,
+    machine.id,
+  ]);
+  if (ping.slug === machine.reportedSlug) return;
+  const name = shownName(ping, known.filter((other) => other.id !== machine.id));
+  await db.runAsync("update environments set reported_slug=?,display_name=? where id=?", [ping.slug, name, machine.id]);
+  await db.runAsync("update direct_machines set display_name=? where id=?", [name, machine.id]);
+}
+
+/** The machine being added reports a name that a known machine already has,
+ * and nothing proves whether they are the same. Only the owner knows: the
+ * machine may have been reinstalled, or moved to a new address. */
+export class SameNameError extends LiveError {
+  constructor(
+    readonly displayName: string,
+    /** Known machines it could be; pass one's id as `as` to continue it. */
+    readonly machines: { id: string; displayName: string }[],
+    /** Whether `as: "new"` can work: telling the two apart needs an id. */
+    readonly canAddAsNew: boolean,
+  ) {
+    super(`Another machine is already named "${displayName}".`);
+  }
+}
+
+/** What was registered: the slug as reported, and the name now shown for it. */
+export interface AddedMachine {
+  id: string;
+  slug: string;
+  displayName: string;
+  installId: string | null;
+}
+
 /**
- * Validate an endpoint with /ping and register it. The environment id reuses
- * an existing environment row with the same slug when one exists, preserving
- * cached history across upgrades and endpoint changes.
+ * Validate an endpoint with /ping and register it. An installation already
+ * known by its permanent id only gets the new address. Otherwise the slug
+ * finds cached history to continue (an upgrade, or the same address), and a
+ * slug that another machine holds is refused with SameNameError until `as`
+ * says what it is (ADR 0007).
  */
 export async function addDirectMachine(
   db: SQLiteDatabase,
@@ -417,8 +509,10 @@ export async function addDirectMachine(
     pingTimeoutMs?: number;
     apiFor?: (endpoint: string) => LiveApi;
     now?: () => number;
+    /** The owner's answer to a SameNameError: a known machine's id, or "new". */
+    as?: string;
   } = {},
-): Promise<{ id: string; slug: string; displayName: string }> {
+): Promise<AddedMachine> {
   const generation = syncGeneration(db);
   const assertActive = () => {
     if (syncGeneration(db) !== generation)
@@ -430,7 +524,7 @@ export async function addDirectMachine(
   const api = validateLiveApi(
     options.apiFor ? options.apiFor(base) : httpLiveApiFor(base, fetch),
   );
-  let ping;
+  let ping: LivePing;
   try {
     ping = await api.ping(pingTimeout.signal);
   } catch (err) {
@@ -441,23 +535,39 @@ export async function addDirectMachine(
   assertActive();
   if (ping.slug.trim().length === 0)
     throw new LiveError("machine reported an empty slug");
+  const installId = ping.installId ?? null;
 
-  const existing = await db.getFirstAsync<{ id: string }>(
-    "select id from environments where slug = ? limit 1",
-    [ping.slug],
-  );
-  const id = existing?.id ?? directEnvId(ping.slug);
-  const registered = await db.getFirstAsync<{ id: string }>(
-    "select id from direct_machines where slug = ?",
-    [ping.slug],
-  );
-  if (registered !== null && registered.id !== id) {
-    throw new LiveError(`machine "${ping.slug}" is already registered`);
-  }
-
+  let displayName = ping.displayName;
+  let id = "";
   await withWriteLock(async () => {
     assertActive();
     await db.withTransactionAsync(async () => {
+      const known = await knownMachines(db);
+      const namesakes = known.filter((machine) => machine.reported === ping.slug);
+      const match =
+        known.find((machine) => installId !== null && machine.install_id === installId) ??
+        namesakes.find(
+          (machine) =>
+            (installId === null || machine.install_id === null) &&
+            (machine.base_url === null || machine.base_url === base),
+        ) ??
+        namesakes.find((machine) => machine.id === options.as);
+      const canAddAsNew = installId !== null;
+      if (!match && namesakes.length > 0 && !(options.as === "new" && canAddAsNew))
+        throw new SameNameError(
+          ping.displayName,
+          namesakes.map((machine) => ({ id: machine.id, displayName: machine.display_name })),
+          canAddAsNew,
+        );
+      // Event ids are derived from the slug, so two machines never share one.
+      const slug =
+        match?.slug ?? firstFree(ping.slug, known.map((machine) => machine.slug), (n) => `${ping.slug}-${n}`);
+      id = match?.id ?? directEnvId(slug);
+      displayName = shownName(ping, known.filter((machine) => machine.id !== id));
+      // A reinstalled machine starts a history of its own, so one whole
+      // reconciliation looks past the old installation's checkpoint.
+      if (match?.install_id && installId !== null && match.install_id !== installId)
+        await kvDelete(db, `direct_full_at_${id}`);
       await db.runAsync(
         `insert into direct_machines (id, slug, base_url, display_name, added_at, last_ping_at, last_error)
          values (?, ?, ?, ?, ?, ?, null)
@@ -466,9 +576,9 @@ export async function addDirectMachine(
            last_ping_at = excluded.last_ping_at, last_error = null`,
         [
           id,
-          ping.slug,
+          slug,
           base,
-          ping.displayName,
+          displayName,
           new Date(now()).toISOString(),
           new Date(now()).toISOString(),
         ],
@@ -480,17 +590,19 @@ export async function addDirectMachine(
       await db.runAsync(
         `insert into environments
            (id, slug, display_name, host_group, os_kind, reporter_version, tokscale_version,
-            export_schema, reporting_timezone, last_heartbeat_at, last_success_at, last_error, live_endpoint)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, ?)
+            export_schema, reporting_timezone, last_heartbeat_at, last_success_at, last_error, live_endpoint,
+            install_id, reported_slug)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, ?, ?, ?)
          on conflict (id) do update set
            display_name = excluded.display_name, host_group = excluded.host_group,
            os_kind = excluded.os_kind, reporter_version = excluded.reporter_version,
            tokscale_version = excluded.tokscale_version, export_schema = excluded.export_schema,
-           reporting_timezone = excluded.reporting_timezone, live_endpoint = excluded.live_endpoint`,
+           reporting_timezone = excluded.reporting_timezone, live_endpoint = excluded.live_endpoint,
+           install_id = coalesce(excluded.install_id, install_id), reported_slug = excluded.reported_slug`,
         [
           id,
-          ping.slug,
-          ping.displayName,
+          slug,
+          displayName,
           ping.hostGroup,
           ping.osKind,
           ping.reporterVersion,
@@ -498,13 +610,15 @@ export async function addDirectMachine(
           ping.exportSchema,
           ping.reportingTimezone,
           base,
+          installId,
+          ping.slug,
         ],
       );
       assertActive();
     });
   });
   publishMirrorChange(db, "machines");
-  return { id, slug: ping.slug, displayName: ping.displayName };
+  return { id, slug: ping.slug, displayName, installId };
 }
 
 /** Registry removal + local data cascade (nothing server-side exists here). */
@@ -665,18 +779,18 @@ async function pullDirectUnlocked(
           }
         }
         assertActive();
-        if (ping.slug !== machine.slug) {
+        const reported = { slug: machine.reportedSlug, installId: machine.installId };
+        if (!sameInstallation(reported, ping)) {
           await ask.earlier;
-          await persistDirectError(
-            db,
-            machine.id,
-            `Endpoint identity changed to ${ping.slug}`,
-            assertActive,
-          );
+          const error =
+            ping.slug === machine.reportedSlug
+              ? `Another installation named "${ping.slug}" answers at this address. If you reinstalled burn there, add the machine again to continue its history.`
+              : `This address now answers as "${ping.slug}", not "${machine.reportedSlug}".`;
+          await persistDirectError(db, machine.id, error, assertActive);
           return {
             ...base,
             state: "skipped",
-            error: `endpoint answered as "${ping.slug}", expected "${machine.slug}"`,
+            error,
             elapsedMs: now() - started,
           };
         }
@@ -688,6 +802,7 @@ async function pullDirectUnlocked(
         await withWriteLock(async () => {
           assertActive();
           await db.withTransactionAsync(async () => {
+            await noteIdentity(db, machine, ping);
             await db.runAsync(
               "update direct_machines set last_ping_at=?,last_error=null where id=?",
               [new Date(now()).toISOString(), machine.id],
@@ -1045,7 +1160,7 @@ async function pullDirectUnlocked(
               timeout.cancel();
             }
             assertActive();
-            if (page.slug !== undefined && page.slug !== machine.slug)
+            if (page.slug !== undefined && page.slug !== ping.slug)
               throw new LiveError("Event page identity mismatch");
             if (range && page.snapshotId !== snapshotId) {
               restart();
