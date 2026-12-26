@@ -41,7 +41,8 @@
       ],
       "./plugins/with-tailnet-http",
       "./plugins/with-workspace-bundle",
-      "./plugins/with-release-signing"
+      "./plugins/with-release-signing",
+      "./plugins/with-lean-release"
     ]
   }
 }
