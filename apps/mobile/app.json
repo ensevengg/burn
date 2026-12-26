@@ -8,11 +8,6 @@
     "userInterfaceStyle": "automatic",
     "backgroundColor": "#0c0d10",
     "icon": "./assets/icon.png",
-    "splash": {
-      "image": "./assets/splash.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#0c0d10"
-    },
     "android": {
       "package": "dev.burn.app",
       "adaptiveIcon": {
@@ -37,6 +32,18 @@
         "expo-camera",
         {
           "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-light.png",
+          "imageWidth": 72,
+          "backgroundColor": "#f3f4f6",
+          "dark": {
+            "image": "./assets/splash-dark.png",
+            "backgroundColor": "#000000"
+          }
         }
       ],
       "./plugins/with-tailnet-http",

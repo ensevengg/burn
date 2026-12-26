@@ -43,7 +43,7 @@ export function publishPullProgress(db: SQLiteDatabase, event: PullProgress): vo
  * Leading-and-trailing rate limit: the first request runs immediately, later
  * ones inside the window collapse into one run when it closes.
  */
-export function coalesce(run: () => void, windowMs: number): { request(): void; cancel(): void } {
+export function coalesce(run: () => void, windowMs: number): { request(): void; flush(): void; cancel(): void } {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let again = false;
   const open = () => {
@@ -64,10 +64,44 @@ export function coalesce(run: () => void, windowMs: number): { request(): void; 
       run();
       open();
     },
+    /** Run now if a request is still waiting for the window to close. */
+    flush() {
+      const waiting = again;
+      this.cancel();
+      if (waiting) run();
+    },
     cancel() {
       if (timer !== null) clearTimeout(timer);
       timer = null;
       again = false;
+    },
+  };
+}
+
+/**
+ * Which query families a mirror change re-reads. Events and systems re-read a
+ * whole window (systems: a day of samples per machine), so a burst shows its
+ * first change at once and the rest together, at most once per window. The
+ * machine and quota lists are a few rows and always refetch at once.
+ */
+export function mirrorRefetcher(
+  refetch: (family: MirrorChange) => void,
+  windowMs: number,
+): { changed(kind: MirrorChange): void; flush(): void } {
+  const events = coalesce(() => refetch("events"), windowMs);
+  const systems = coalesce(() => refetch("systems"), windowMs);
+  return {
+    changed(kind) {
+      if (kind === "events") events.request();
+      else if (kind === "systems") systems.request();
+      else refetch(kind);
+      // Systems shows machine names, endpoints and heartbeats too.
+      if (kind === "machines") systems.request();
+    },
+    /** For teardown: a change still waiting is refetched, never dropped. */
+    flush() {
+      events.flush();
+      systems.flush();
     },
   };
 }

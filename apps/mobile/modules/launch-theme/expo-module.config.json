@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["dev.burn.launchtheme.LaunchThemeModule"]
+  }
+}

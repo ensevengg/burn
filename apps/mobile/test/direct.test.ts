@@ -642,6 +642,44 @@ test("an aborted direct pull cannot commit a downloaded page queued behind anoth
   ).toEqual({ n: 0 });
 });
 
+test("a downloaded page is hashed while another writer holds the lock, not after", async () => {
+  const { withWriteLock } = await import("../src/lib/writelock");
+  const fx = mirrorFixture();
+  let release!: () => void;
+  let lock: Promise<void> | undefined;
+  const api: LiveApi = {
+    ping: async () => ping(),
+    events: async () => {
+      lock = withWriteLock(() => new Promise<void>((resolve) => (release = resolve)));
+      return { sinceMs: 0, generatedAt: "2026-09-30T10:00:00Z", events: [ingestRow()] };
+    },
+    quotas: async () => ({ generatedAt: "2026-09-30T10:00:00Z", quotas: [] }),
+  };
+  await addDirectMachine(fx.db, "http://win", { apiFor: () => api });
+  // The id's hash reads its input character by character.
+  const identity = `win|${ingestRow().client}|${ingestRow().dedupKey}`;
+  const original = String.prototype.charCodeAt;
+  let hashed = false;
+  String.prototype.charCodeAt = function (index: number) {
+    if (String(this) === identity) hashed = true;
+    return original.call(this, index);
+  };
+  let hashedBeforeRelease: boolean;
+  let pending: Promise<unknown>;
+  try {
+    pending = pullDirectFromMachines(fx.db, { apiFor: () => api });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    hashedBeforeRelease = hashed;
+  } finally {
+    String.prototype.charCodeAt = original;
+    release();
+  }
+  await lock;
+  await pending;
+  expect(hashedBeforeRelease).toBe(true);
+  expect(await fx.db.getFirstAsync("select count(*) as n from usage_events")).toEqual({ n: 1 });
+});
+
 test("older direct quotas and later errors cannot evict the last successful quota", async () => {
   const fx = mirrorFixture();
   const q = {
@@ -1109,7 +1147,7 @@ test("health downloaded after reset cannot repopulate the mirror", async () => {
 
     await pullDirectFromMachines(fx.db, { apiFor });
 
-    const { totals } = await queryWindowOverview(fx.db, "UTC", null, "tokens", "yearly");
+    const { totals } = await queryWindowOverview(fx.db, "UTC", null, "yearly");
     expect(totals).toMatchObject({
       inputTokens: 30,
       outputTokens: 6,
@@ -1122,7 +1160,7 @@ test("health downloaded after reset cannot repopulate the mirror", async () => {
     fx.native.close();
   });
 
-test("unchanged reconciliation pages neither evict caches nor refetch event screens", async () => {
+test("unchanged reconciliation pages do not refetch event screens", async () => {
   const { subscribeMirrorChanges } = await import("../src/lib/sync-state");
   const fx = mirrorFixture();
   let clock = Date.parse("2026-10-01T00:00:00Z");
@@ -1728,14 +1766,10 @@ test("reconciling a page asks which rows exist a few times, not once per insert 
     quotas: async () => ({ generatedAt: "2026-09-30T10:00:00Z", quotas: [] }),
   };
   await addDirectMachine(fx.db, "http://win", { apiFor: () => api });
-  const lookups: number[] = [];
-  const getAll = fx.db.getAllAsync.bind(fx.db);
-  (fx.db as unknown as { getAllAsync: unknown }).getAllAsync = async (sql: string, params: unknown[] = []) => {
-    if (sql.includes("select event_id from usage_events where event_id in")) lookups.push(params.length);
-    return (getAll as (sql: string, params: unknown[]) => Promise<unknown[]>)(sql, params);
-  };
   expect((await pullDirectFromMachines(fx.db, { apiFor: () => api }))[0]!.pulledEvents).toBe(1000);
-  expect(lookups).toEqual([500, 500]);
+  const lookups = fx.writes.filter((write) => write.sql.includes("into reconcile_new_events"));
+  expect(lookups.length).toBeGreaterThan(0);
+  expect(lookups.length).toBeLessThanOrEqual(10);
   expect(await fx.db.getFirstAsync("select count(*) as n from usage_events")).toEqual({ n: 1000 });
 });
 

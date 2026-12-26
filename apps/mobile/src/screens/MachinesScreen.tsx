@@ -12,6 +12,7 @@ import { useTheme } from "../lib/theme-context";
 import { useNow } from "../lib/use-now";
 import { confirmDestructive } from "../lib/confirm-destructive";
 import { INSTALL_COMMANDS, parsePairingCode } from "../lib/pairing";
+import { PeerSearch } from "../lib/peer-search";
 import { canScanQr, scanQr } from "../lib/qr-scan";
 import { hairline, radius, spacing, type } from "../theme";
 import { Button, Card, Empty, SectionTitle } from "../ui/primitives";
@@ -59,7 +60,7 @@ export function MachinesScreen() {
   return (
     <Screen title="Machines" trailing={trailing}>
       {machines.data !== undefined && machines.data.length === 0 ? (
-        <Empty message="Tap + and scan the QR code burn shows on your machine." />
+        <Empty message="Tap + to add a machine." />
       ) : (
         <>
           <SectionTitle trailing={`${machines.data?.length ?? 0} reporters`}>Environments</SectionTitle>
@@ -95,9 +96,9 @@ function describe(
 ): { text: string; tone: "ok" | "muted" | "warn" } {
   if (demo) return { text: `Demo machine · last report ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
   if (live === undefined) return { text: `Not checked yet · last contact ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
-  if (live.state === "offline") return { text: `Unreachable · showing cached history · seen ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
+  if (live.state === "offline") return { text: `Unreachable · seen ${formatRelative(machine.lastHeartbeatAt, now)}`, tone: "muted" };
   if (live.state === "skipped") return { text: "Endpoint answered as a different machine", tone: "warn" };
-  if (live.state === "error") return { text: "Pull failed · showing cached history", tone: "warn" };
+  if (live.state === "error") return { text: "Pull failed", tone: "warn" };
   if (live.quotaError) return { text: "Live · quota refresh failed", tone: "warn" };
   if (live.metricsError) return { text: "Live · health refresh failed", tone: "warn" };
   const events = live.pulledEvents > 0 ? `+${live.pulledEvents.toLocaleString("en")} events` : "no new events";
@@ -222,7 +223,7 @@ function AddMachine({
 }: {
   onDone: () => void;
   addMachine: (url: string) => Promise<{ slug: string; displayName: string }>;
-  discover: () => Promise<DiscoveredMachine[]>;
+  discover: (onFound: (machines: DiscoveredMachine[]) => void) => Promise<DiscoveredMachine[]>;
   initialUrl: string | null;
 }) {
   const { C } = useTheme();
@@ -235,36 +236,37 @@ function AddMachine({
   // so only the first machine ever has to be scanned or typed.
   const [found, setFound] = useState<DiscoveredMachine[]>([]);
   const [looking, setLooking] = useState(false);
+  const [search] = useState(() => new PeerSearch(discover, (machines, stillLooking) => {
+    setFound(machines);
+    setLooking(stillLooking);
+  }));
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
-  const refreshFound = useCallback(async (): Promise<DiscoveredMachine[]> => {
-    setLooking(true);
-    try {
-      const machines = await discover();
-      if (alive.current) setFound(machines);
-      return machines;
-    } catch {
-      return [];
-    } finally {
-      if (alive.current) setLooking(false);
-    }
-  }, [discover]);
-  useEffect(() => { void refreshFound(); }, [refreshFound]);
+  const typed = useRef(url);
+  typed.current = url;
+  useEffect(() => {
+    void search.search();
+    return () => { alive.current = false; search.close(); };
+  }, [search]);
 
   const add = (target: string, closeIfAlone: boolean) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     void addMachine(target)
-      .then(async (machine) => {
-        if (!alive.current) return;
-        setAdded((current) => [...current, machine.displayName]);
-        setUrl("");
-        setFound((current) => current.filter((other) => other.slug !== machine.slug));
-        const others = await refreshFound();
-        if (closeIfAlone && others.length === 0 && alive.current) onDone();
-      })
-      .catch((err: Error) => alive.current && setError(err.message))
+      .then(
+        (machine) => {
+          if (!alive.current) return;
+          setAdded((current) => [...current, machine.displayName]);
+          setUrl("");
+          search.registered(machine.slug);
+          // The new machine may see others. The add is done either way, so
+          // the sheet stays usable meanwhile, and closes only if nobody uses it.
+          void search.search().then((nothingFound) => {
+            if (closeIfAlone && nothingFound && alive.current && typed.current === "") onDone();
+          });
+        },
+        (err: Error) => { if (alive.current) setError(err.message); },
+      )
       .finally(() => alive.current && setBusy(false));
   };
   const submit = () => valid && add(url.trim(), true);
@@ -275,7 +277,7 @@ function AddMachine({
       (text) => {
         if (text === null) return;
         const scanned = parsePairingCode(text);
-        if (scanned === null) setError("That QR code is not a burn machine. Scan the code burn-report prints.");
+        if (scanned === null) setError("Not a burn QR code. Scan the one burn-report prints.");
         else add(scanned, true);
       },
       (err: Error) => setError(err.message),
@@ -290,8 +292,7 @@ function AddMachine({
       {added.length === 0 ? (
         <>
           <Text style={[type.muted, { color: C.muted, marginTop: 6, lineHeight: 18 }]}>
-            Install burn on the machine; it starts with the machine and shows a QR code. Already installed? Run
-            burn-report pair.
+            Install burn, then scan the QR code it shows. Already installed? Run burn-report pair.
           </Text>
           <Text selectable style={[styles.command, { color: C.text, backgroundColor: C.panelAlt, borderColor: C.border }]}>
             {`# Linux, macOS, WSL\n${INSTALL_COMMANDS.unix}\n\n# Windows (PowerShell)\n${INSTALL_COMMANDS.windows}`}
@@ -308,7 +309,7 @@ function AddMachine({
         </>
       ) : (
         <Text style={[type.muted, { color: C.muted, marginTop: 6, lineHeight: 18 }]}>
-          {looking ? "Looking for your other machines…" : found.length > 0 ? "Your other machines are below." : "No other machines found on your tailnet."}
+          {found.length > 0 ? "Your other machines are below." : looking ? "Looking for your other machines…" : "No other machines found on your tailnet."}
         </Text>
       )}
       {found.length > 0 && (

@@ -10,6 +10,7 @@ export type ModeGlyph = "leaf" | "balance" | "bolt" | "flame" | "dot";
 
 export interface ModeMeta {
   label: string;
+  /** Read out as the mode button's accessibility hint; not shown. */
   description: string;
   glyph: ModeGlyph;
   /** 0 = coolest/quietest … 1 = hottest/loudest. */
@@ -74,8 +75,8 @@ export function formatRpm(rpm: number): string {
 export function controlFailure(err: unknown, machineName: string): string {
   const error = err as (Error & { status?: number }) | null | undefined;
   const text = (error?.message ?? String(err)).replace(/^https?:\/\/\S+: /, "");
-  if (/timed out|aborted|cancel/i.test(text)) return `${machineName} didn't answer in time. Showing its mode as it reports it.`;
-  if (error?.name === "LiveUnreachableError") return `Couldn't reach ${machineName}. Try again once it's back online.`;
+  if (/timed out|aborted|cancel/i.test(text)) return `${machineName} didn't answer in time.`;
+  if (error?.name === "LiveUnreachableError") return `Couldn't reach ${machineName}.`;
   if (error?.status === 403 || error?.status === 404 || error?.status === 409) return text;
   return `Couldn't switch: ${text}`;
 }

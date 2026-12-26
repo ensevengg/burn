@@ -48,7 +48,14 @@ export interface LivePing {
   serverNowMs: number;
 }
 
+/** Set on a response served from a snapshot older than the pull asking for it
+ * (see LivePageRequest.after), with a scan running or due to replace it. A header, because 304s
+ * and cached page bodies must be able to carry it. */
+export const AGED_HEADER = "x-burn-aged";
+
 export interface LiveEventsPage {
+  /** See AGED_HEADER; only ever set for a request that allowed it. */
+  aged?: boolean;
   slug?: string;
   scanStartedAtMs?: number;
   scanMs?: number;
@@ -96,6 +103,8 @@ export const DAY_MS = 86_400_000;
  * earliest of them, instead of the whole history every day.
  */
 export interface LiveDigestsPage {
+  /** See AGED_HEADER; the pages of this snapshot are then aged too. */
+  aged?: boolean;
   snapshotId: string;
   contentHash: string;
   generatedAt: string;
@@ -126,6 +135,22 @@ export function earliestChangedDayMs(
   return earliest === null ? null : Math.max(0, earliest) * DAY_MS;
 }
 
+/**
+ * An event page cursor: `<snapshot>:<since>:<offset>`, plus `:desc` for a
+ * newest-first window. Offset 0 names a window's first page, which lets the
+ * phone open a window on one particular snapshot (the one a digest list
+ * describes) instead of whichever is newest; the reporter answers 410 once
+ * that snapshot is gone. Deployed phones and reporters rely on this format.
+ */
+export function eventPageCursor(
+  snapshotId: string,
+  sinceMs: number,
+  offset: number,
+  order: "asc" | "desc",
+): string {
+  return `${snapshotId}:${sinceMs}:${offset}${order === "desc" ? ":desc" : ""}`;
+}
+
 export interface LiveMetricsPage {
   generatedAt: string;
   metrics: MachineMetricInput[];
@@ -136,6 +161,13 @@ export interface LivePageRequest {
   cursor?: string;
   knownHash?: string;
   force?: boolean;
+  /** Take an aged answer now rather than wait for the scan replacing it (the
+   * caller asks again). Older reporters ignore it and are never aged. */
+  acceptAged?: boolean;
+  /** Machine time (`/ping` serverNowMs) this pull began. With `acceptAged`, a
+   * snapshot from before it is aged; without, the answer waits for the scan
+   * an aged answer promised. Older reporters ignore it. */
+  after?: number;
   /** First-page order; continuation cursors carry it. Older reporters ignore it. */
   order?: "asc" | "desc";
 }
@@ -153,7 +185,7 @@ export interface LiveApi {
   /** Other reporters this machine can see on the tailnet (ADR 0005). */
   peers?(signal?: AbortSignal): Promise<LivePeersPage>;
   /** Per-day content digests; only reporters advertising the capability answer. */
-  digests?(signal?: AbortSignal): Promise<LiveDigestsPage>;
+  digests?(signal?: AbortSignal, page?: Pick<LivePageRequest, "acceptAged" | "after">): Promise<LiveDigestsPage>;
   /** Opt-in control (ADR 0004); only machines advertising it answer. */
   powerMode?(signal?: AbortSignal): Promise<PowerModeState>;
   /** Apply a mode; resolves with the state read back after the change. */
@@ -257,6 +289,7 @@ export function httpLiveApiFor(
           ?.replace(/^W\//, "")
           .replaceAll('"', ""),
         notModified: true,
+        ...(response.headers.get(AGED_HEADER) === "1" ? { aged: true } : {}),
       };
     }
     const length = Number(response.headers.get("content-length"));
@@ -291,6 +324,7 @@ export function httpLiveApiFor(
         response.status,
       );
     }
+    if (response.headers.get(AGED_HEADER) === "1") return { ...expectObject(body, "response"), aged: true };
     return body;
   }
   return validateLiveApi({
@@ -302,6 +336,8 @@ export function httpLiveApiFor(
       if (page.cursor) params.set("cursor", page.cursor);
       else if (page.order) params.set("order", page.order);
       if (page.force) params.set("force", "1");
+      if (page.acceptAged) params.set("aged", "ok");
+      if (page.after !== undefined) params.set("after", String(page.after));
       return call(
         `/live/events${params.size ? `?${params}` : ""}`,
         signal,
@@ -310,7 +346,8 @@ export function httpLiveApiFor(
     },
     quotas: async (signal) => call("/live/quotas", signal),
     metrics: async (sinceMs, signal) => call(`/live/metrics?since=${Math.floor(sinceMs)}`, signal),
-    digests: async (signal) => call("/live/digests", signal),
+    digests: async (signal, page = {}) => 
+      call(`/live/digests${page.acceptAged ? `?aged=ok${page.after === undefined ? "" : `&after=${page.after}`}` : ""}`, signal),
     peers: async (signal) => call("/live/peers", signal),
     powerMode: async (signal) => call(POWER_MODE_PATH, signal),
     setPowerMode: async (mode, signal) => call(POWER_MODE_PATH, signal, undefined, { mode }),
@@ -394,6 +431,7 @@ export function parseLiveEventsPage(raw: unknown): LiveEventsPage {
     ...(page.notModified === undefined
       ? {}
       : { notModified: boolean(page.notModified, "notModified") }),
+    ...(page.aged === undefined ? {} : { aged: boolean(page.aged, "aged") }),
     sinceMs: orNullNumber(page.sinceMs),
     generatedAt: timestamp(page.generatedAt, "generatedAt"),
     events,
@@ -526,6 +564,7 @@ export function parseLiveDigestsPage(raw: unknown): LiveDigestsPage {
     return [day, digest];
   });
   return {
+    ...(page.aged === undefined ? {} : { aged: boolean(page.aged, "aged") }),
     snapshotId: identity(page.snapshotId, "snapshotId"),
     contentHash: identity(page.contentHash, "contentHash"),
     generatedAt: timestamp(page.generatedAt, "generatedAt"),

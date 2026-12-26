@@ -56,9 +56,6 @@ export function SettingsScreen() {
       <SectionTitle>Appearance</SectionTitle>
       <Card>
         <Segmented options={THEME_OPTIONS} value={themeMode} onChange={setThemeMode} />
-        <Text style={[type.muted, { color: C.muted, marginTop: spacing.m, lineHeight: 18 }]}>
-          Graphite dark uses true black for OLED panels. System follows your phone.
-        </Text>
       </Card>
 
       <SectionTitle>Connection</SectionTitle>
@@ -66,11 +63,7 @@ export function SettingsScreen() {
         <Row
           first
           title="Backend"
-          subtitle={
-            mode === "direct"
-              ? "Reads your machines directly over Tailscale. Cached history stays available offline."
-              : "Bundled demo data. Choose Tailscale during setup to connect real machines."
-          }
+          subtitle={mode === "direct" ? undefined : "Clear demo data to connect your machines."}
           trailing={<Chip tone={mode === "direct" ? "green" : "yellow"} dot>{mode === "direct" ? "Tailscale" : "Demo"}</Chip>}
         />
         {mode === "direct" && (
@@ -83,7 +76,7 @@ export function SettingsScreen() {
         )}
         <Row
           title="Reporting timezone"
-          subtitle={`${reportingTimezone} · days and months bucket here at render time`}
+          subtitle={reportingTimezone}
           onPress={() => {
             LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
             setTzPicker(!tzPicker);
@@ -125,7 +118,6 @@ export function SettingsScreen() {
           first
           destructive
           title={mode === "direct" ? "Disconnect & wipe local cache" : "Clear demo data"}
-          subtitle="Asks before deleting anything. Your machines keep their data."
           onPress={confirmWipe}
         />
       </Card>
@@ -137,11 +129,7 @@ export function SettingsScreen() {
           <Text style={[type.mono, { color: C.faint }]}>{`schema v${SYNC_SCHEMA_VERSION} · tokscale ${TOKSCALE_PIN}`}</Text>
         </View>
         <Text style={[type.muted, { color: C.muted, marginTop: 10, lineHeight: 18 }]}>
-          burn wraps tokscale (MIT, by junhoyeo) to parse 50+ AI coding agents, priced with LiteLLM data. Your machines
-          run the burn-report reporter; this app reads them over your tailnet. No burn servers, accounts or telemetry.
-        </Text>
-        <Text style={[type.muted, { color: C.faint, marginTop: 8, lineHeight: 18 }]}>
-          Open source under MIT. AGENTS.md documents every architectural decision (D1–D12).
+          Built on tokscale (MIT, by junhoyeo). Prices from LiteLLM.
         </Text>
       </Card>
     </Screen>

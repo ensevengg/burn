@@ -222,12 +222,11 @@ function notice(
   readFailing: boolean,
   write: { pending: string | null; error: string | null; confirmed: string | null },
   online: boolean,
-  machineName: string,
 ): Notice {
   if (write.pending !== null) return { tone: "muted", text: `Switching to ${modeMeta(write.pending).label}…` };
   if (write.error !== null) return { tone: "err", text: write.error };
-  if (write.confirmed !== null) return { tone: "ok", text: `${modeMeta(write.confirmed).label} confirmed by ${machineName}` };
-  if (!online) return { tone: "warn", text: "Machine offline · showing the last reading" };
+  if (write.confirmed !== null) return { tone: "ok", text: `${modeMeta(write.confirmed).label} confirmed` };
+  if (!online) return { tone: "warn", text: "Offline · last reading" };
   if (readFailing) return { tone: "warn", text: "Lost contact · retrying" };
   return null;
 }
@@ -284,7 +283,7 @@ export function PowerModePanel({
           <Text style={[type.muted, { color: C.warn, marginTop: spacing.s }]} numberOfLines={2}>
             {state.isError
               ? controlFailure(state.error, machineName)
-              : `${machineName} is offline. Its power mode appears when it answers again.`}
+              : `${machineName} is offline.`}
           </Text>
         ) : (
           <Skeleton style={[styles.skeleton, { backgroundColor: C.panelAlt }]} />
@@ -300,7 +299,6 @@ export function PowerModePanel({
     state.isError,
     { pending, error: failure, confirmed },
     online,
-    machineName,
   );
   const toneColor = { ok: C.ok, err: C.err, muted: C.muted, warn: C.warn };
   // Errors can carry an instruction, so they get the full width below the
@@ -331,7 +329,7 @@ export function PowerModePanel({
           <Text style={[styles.modeTitle, { color: C.text }]} numberOfLines={1}>
             {meta?.label ?? "Unknown"}
           </Text>
-          {/* Status takes the description's place, so the panel never grows. */}
+          {/* The status line is always laid out, so a status never grows the panel. */}
           <Text
             accessibilityLiveRegion="polite"
             style={[type.muted, styles.modeLine, { color: inline === null ? C.muted : toneColor[inline.tone] }]}
@@ -340,8 +338,8 @@ export function PowerModePanel({
             {inline !== null
               ? inline.text
               : data.mode !== null && !data.modes.includes(data.mode)
-                ? "Selected on the machine itself; pick a mode to take over."
-                : (meta?.description ?? "The machine did not report its current mode.")}
+                ? "Set on the machine"
+                : " "}
           </Text>
           {data.degraded !== null && (
             <Text style={[type.muted, { color: C.warn, marginTop: 4 }]} numberOfLines={2}>

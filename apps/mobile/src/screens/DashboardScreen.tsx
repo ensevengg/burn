@@ -1,8 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, StyleSheet, Text, View } from "react-native";
-import { useNavigation, type NavigationProp, type ParamListBase } from "@react-navigation/native";
-import { useGranularityMaxQuery, useMachinesQuery, useQuotasQuery, useWindowOverviewQuery } from "../data/queries";
-import { eventTokens, type QuotaCard, type WindowOverview } from "../data/repository";
+import { useGranularityMaxQuery, useQuotasQuery, useWindowOverviewQuery } from "../data/queries";
+import { eventTokens, rankClients, type QuotaCard, type WindowOverview } from "../data/repository";
 import {
   bucketTitle,
   formatCost,
@@ -24,9 +23,9 @@ import { useTheme } from "../lib/theme-context";
 import { useNow } from "../lib/use-now";
 import { fillSeries, rollupYears } from "../lib/series";
 import { DASHBOARD_RANGES, USAGE_RANGES, usageWindowStart, type UsageRangeId } from "../lib/usage-range";
-import { gutter, hairline, motion, radius, spacing, type } from "../theme";
-import { Card, Dot, Empty, Ring, SectionTitle, Segmented, ShareBar } from "../ui/primitives";
-import { easeOut, FadeIn, PressableScale, Skeleton, TweenText, useTweenedNumber } from "../ui/motion";
+import { gutter, motion, radius, spacing, type } from "../theme";
+import { Card, Empty, Ring, SectionTitle, Segmented, ShareBar } from "../ui/primitives";
+import { easeOut, FadeIn, Skeleton, TweenText, useTweenedNumber } from "../ui/motion";
 import { UsageChart, type ChartPoint } from "../ui/charts";
 import { Screen } from "../ui/screen";
 
@@ -62,9 +61,6 @@ export function DashboardScreen() {
       </FadeIn>
       <FadeIn delay={160}>
         <Limits />
-      </FadeIn>
-      <FadeIn delay={200}>
-        <MachineStrip />
       </FadeIn>
     </Screen>
   );
@@ -141,18 +137,18 @@ function UsageHero({
   const { C } = useTheme();
   const { reportingTimezone } = useApp();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
   // The peak scans all history; start it only once the window has painted
   // so first paint never queues behind it.
   const overviewData = overview.data !== undefined && !overview.isPlaceholderData ? overview.data : undefined;
-  const peak = useGranularityMaxQuery(range.granularity, metric, overviewData !== undefined && range.days !== null);
+  const peak = useGranularityMaxQuery(range.granularity, overviewData !== undefined && range.days !== null);
   const [scrub, setScrub] = useState<number | null>(null);
 
   // Placeholder rows belong to the previous selection: keep showing the last
   // consistent snapshot, dimmed, until the new window lands. The ceiling
   // starts from the window's own peak and morphs to the historical one; a
   // placeholder peak from another granularity is never used.
-  const peakData = peak.data !== undefined && !peak.isPlaceholderData ? peak.data : undefined;
+  const peakData = peak.data !== undefined && !peak.isPlaceholderData ? peak.data[metric] : undefined;
   const fresh = useMemo(
     () => (overviewData === undefined ? null : buildSnapshot(overviewData, metric, rangeId, reportingTimezone, peakData)),
     [overviewData, peakData, metric, rangeId, reportingTimezone],
@@ -332,8 +328,9 @@ function DeltaTag({ delta, format }: { delta: Delta | null; format: (n: number) 
 const AgentShares = memo(function AgentShares({ metric, rangeId }: { metric: Metric; rangeId: UsageRangeId }) {
   const { C } = useTheme();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
-  const clients = overview.data?.byClient ?? [];
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
+  const byClient = overview.data?.byClient;
+  const clients = useMemo(() => rankClients(byClient ?? [], metric), [byClient, metric]);
   // Hold the section's space on first load so Limits doesn't paint here and get pushed down.
   if (overview.data === undefined) return <SectionSkeleton title="Agents" height={164} corner={radius.m} />;
   if (clients.length === 0) return null;
@@ -382,7 +379,7 @@ const AgentShares = memo(function AgentShares({ metric, rangeId }: { metric: Met
 const TokenBreakdown = memo(function TokenBreakdown({ metric, rangeId }: { metric: Metric; rangeId: UsageRangeId }) {
   const { C } = useTheme();
   const range = USAGE_RANGES[rangeId];
-  const overview = useWindowOverviewQuery(range.days, metric, range.granularity);
+  const overview = useWindowOverviewQuery(range.days, range.granularity);
   const totals = overview.data?.totals;
   if (totals === undefined) return <SectionSkeleton title="Tokens" height={110} corner={radius.l} />;
   const savings = overview.data?.cacheSavings ?? null;
@@ -495,9 +492,10 @@ function Limits() {
   if (quotas.data === undefined) return null;
   return (
     <>
-      <SectionTitle trailing={checkingMachines ? "checking…" : "most urgent first"}>Limits</SectionTitle>
+      {/* A blank trailing keeps the row's height, so "checking…" never shifts the cards. */}
+      <SectionTitle trailing={checkingMachines ? "checking…" : " "}>Limits</SectionTitle>
       {subscriptions.length === 0 ? (
-        <Empty message="No limits yet. They arrive with the next pull from a connected machine." />
+        <Empty message="No limits yet." />
       ) : (
         subscriptions.map((sub) => {
           const stale = now - Date.parse(sub.fetchedAt) > STALE_QUOTA_MS;
@@ -553,45 +551,6 @@ function Limits() {
   );
 }
 
-function MachineStrip() {
-  const { C } = useTheme();
-  const { machineStates } = useSyncStatus();
-  const machines = useMachinesQuery();
-  const navigation = useNavigation<NavigationProp<ParamListBase>>();
-  const now = useNow();
-  if (machines.data === undefined || machines.data.length === 0) return null;
-  return (
-    <>
-      <SectionTitle trailing="Manage" onTrailingPress={() => navigation.navigate("machines")}>
-        Machines
-      </SectionTitle>
-      <View style={styles.machineStrip}>
-        {machines.data.map((machine) => {
-          const state = machineStates[machine.id];
-          const live = state === "live";
-          return (
-            <PressableScale
-              key={machine.id}
-              accessibilityRole="button"
-              accessibilityLabel={`${machine.displayName}, ${live ? "live" : "last seen " + formatRelative(machine.lastHeartbeatAt, now)}`}
-              onPress={() => navigation.navigate("machines")}
-              style={[styles.machineChip, { backgroundColor: C.panel, borderColor: C.border }]}
-            >
-              <Dot color={live ? C.ok : state === "error" || state === "skipped" ? C.warn : C.faint} size={7} />
-              <Text style={[type.muted, { color: C.text, fontWeight: "600" }]} numberOfLines={1}>
-                {machine.displayName}
-              </Text>
-              <Text style={[type.muted, { color: C.faint }]}>
-                {live ? "live" : formatRelative(machine.lastHeartbeatAt, now).replace(" ago", "")}
-              </Text>
-            </PressableScale>
-          );
-        })}
-      </View>
-    </>
-  );
-}
-
 const styles = StyleSheet.create({
   hero: { paddingHorizontal: gutter, paddingTop: spacing.s },
   heroTop: { flexDirection: "row", alignItems: "center", gap: spacing.m, marginBottom: 6 },
@@ -618,14 +577,4 @@ const styles = StyleSheet.create({
   limitPct: { fontSize: 12, fontWeight: "700", fontVariant: ["tabular-nums"], letterSpacing: -0.3 },
   limitName: { fontSize: 11.5, fontWeight: "600", marginTop: 6 },
   limitReset: { fontSize: 10.5, fontVariant: ["tabular-nums"], marginTop: 1 },
-  machineStrip: { flexDirection: "row", flexWrap: "wrap", gap: spacing.s, marginHorizontal: gutter },
-  machineChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 12,
-    height: 34,
-    borderRadius: radius.pill,
-    borderWidth: hairline,
-  },
 });
