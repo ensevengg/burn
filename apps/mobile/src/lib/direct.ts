@@ -1243,8 +1243,10 @@ async function persistDirectError(
 ) {
   await withWriteLock(async () => {
     assertActive();
-    // A successful ping clears the flag; only a failure to connect sets it.
+    // Only a failure to connect sets the flag. A ping clears it, and so does
+    // this: an older ask of the pass may have failed after that ping.
     if (unreachable) await kvSetString(db, unreachableKey(id), "1");
+    else await kvDelete(db, unreachableKey(id));
     await db.runAsync("update direct_machines set last_error=? where id=?", [
       error,
       id,
