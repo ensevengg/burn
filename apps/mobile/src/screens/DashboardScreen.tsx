@@ -495,7 +495,7 @@ function Limits() {
       {/* A blank trailing keeps the row's height, so "checking…" never shifts the cards. */}
       <SectionTitle trailing={checkingMachines ? "checking…" : " "}>Limits</SectionTitle>
       {subscriptions.length === 0 ? (
-        <Empty message="No limits yet." />
+        <Empty message="No recent limits." />
       ) : (
         subscriptions.map((sub) => {
           const stale = now - Date.parse(sub.fetchedAt) > STALE_QUOTA_MS;
