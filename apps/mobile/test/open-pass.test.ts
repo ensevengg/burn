@@ -276,6 +276,24 @@ test("a failed quota read is read again by the next refresh of the pass", async 
   t.close();
 });
 
+test("a machine whose events failed can be asked again while its quota read is slow", async () => {
+  const t = await setup("live");
+  const [live] = t.machines as [FakeMachine];
+  live.add(2);
+  live.hold("events", "quotas");
+  const first = t.pull();
+  await until(() => live.waiting("events") === 1 && live.waiting("quotas") === 1);
+  live.release("events", "fail");
+  await tick();
+  const second = t.pull();
+  await until(() => t.count(live) === 2);
+  expect(live.waiting("quotas")).toBe(1);
+  live.release("quotas");
+  expect((await first)[0]!.state).toBe("live");
+  expect(await second).toEqual(await first);
+  t.close();
+});
+
 test("the newest outcome is the one recorded, even when an older ask ends later", async () => {
   const t = await setup("live");
   const [live] = t.machines as [FakeMachine];
