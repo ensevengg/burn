@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { platform } from "node:os";
 import { join } from "node:path";
 import { TOKSCALE_PIN } from "@burn/sync-api";
 import { configSchema, loadConfig, saveConfig, configPath } from "../src/config.js";
-import { usageReportSchema } from "../src/tokscale.js";
+import { fetchUsage, prepareTokscale, usageReportSchema } from "../src/tokscale.js";
+import { createLiveFetch } from "../src/serve.js";
+import { MachineSnapshots } from "../src/snapshots.js";
 import { detectOsKind, tokscaleQuotaInputs, runInit } from "../src/commands.js";
 
 let dir: string;
@@ -163,7 +165,6 @@ describe("spawnRunner", () => {
 describe("exporter pin check", () => {
   test.skipIf(platform() === "win32")("sees an exporter rebuilt under a running daemon", async () => {
     const { exporterVersion, exporterCapabilities } = await import("../src/exporter");
-    const { chmodSync } = await import("node:fs");
     const bin = join(dir, "burn-events");
     const versionFile = join(dir, "version");
     writeFileSync(versionFile, "4.21.0");
@@ -184,4 +185,85 @@ describe("exporter pin check", () => {
       else process.env["BURN_EVENTS_BIN"] = previous;
     }
   });
+});
+
+describe("the first scan of a long history", () => {
+  /** An exporter whose scans take as long as the `scan` file says. */
+  function slowExporter() {
+    const bin = join(dir, "burn-events");
+    const scan = join(dir, "scan");
+    writeFileSync(bin, `#!/bin/sh
+case "$1" in
+  --version) echo "burn-events ${TOKSCALE_PIN}";;
+  --capabilities) echo '{"protocol":2,"tokscale_version":"${TOKSCALE_PIN}","capabilities":["fingerprint-v1"]}';;
+  --fingerprint) exit 1;;
+  *) exec sleep "$(cat "${scan}")";;
+esac
+`);
+    chmodSync(bin, 0o755);
+    process.env["BURN_EVENTS_BIN"] = bin;
+    return (seconds: number) => writeFileSync(scan, String(seconds));
+  }
+  afterEach(() => { delete process.env["BURN_EVENTS_BIN"]; });
+
+  test.skipIf(platform() === "win32")("may outlast the usual limit; later ones may not", async () => {
+    const takes = slowExporter();
+    const store = new MachineSnapshots(TOKSCALE_PIN, { scanTimeouts: { first: 5_000, later: 150 } });
+    takes(0.4);
+    expect((await store.get()).events).toEqual([]);
+    await expect(store.get(true)).rejects.toThrow("timed out after 150ms");
+    // Even after a failure: the parse cache is there.
+    await expect(store.get(true)).rejects.toThrow("timed out after 150ms");
+  });
+
+  test.skipIf(platform() === "win32")("still ends and is reported when the exporter hangs, while /ping answers", async () => {
+    slowExporter()(30);
+    const store = new MachineSnapshots(TOKSCALE_PIN, { scanTimeouts: { first: 400, later: 150 } });
+    const live = createLiveFetch({
+      config: configSchema.parse({ environmentSlug: "box", environmentName: "Box" }),
+      exporterCheck: async () => TOKSCALE_PIN,
+      exporterScan: async () => { await store.get(); return ""; },
+      usage: async () => [],
+    });
+    const reports: string[] = [];
+    const stop = store.keepWarm(10_000, (message) => reports.push(message));
+    try {
+      const events = live(new Request("http://box/live/events"));
+      const ping = await Promise.race([live(new Request("http://box/ping")), events]);
+      expect(await ping.json()).toMatchObject({ slug: "box", ready: false });
+      expect((await events).status).toBe(500);
+      expect(reports).toEqual([expect.stringContaining("timed out after 400ms")]);
+    } finally {
+      stop();
+    }
+  });
+});
+
+test.skipIf(platform() === "win32")("tokscale is found ahead of the first quota request, which looks again if that failed", async () => {
+  const log = join(dir, "log");
+  const path = process.env["PATH"];
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+  for (const name of ["bun", "npx", "tokscale"]) {
+    writeFileSync(join(dir, name), `#!/bin/sh
+echo "${name} $*" >> "${log}"
+[ -e "${dir}/online" ] || exit 1
+case "$*" in *--version*) echo "tokscale 9.9.9";; *) echo "[]";; esac
+`);
+    chmodSync(join(dir, name), 0o755);
+  }
+  process.env["PATH"] = `${dir}:/usr/bin:/bin`;
+  try {
+    prepareTokscale("9.9.9");
+    while (calls().length < 3) await Bun.sleep(5);
+    expect(calls()).toEqual(["bun x tokscale@9.9.9 --version", "npx -y tokscale@9.9.9 --version", "tokscale --version"]);
+    await Bun.sleep(20);
+    writeFileSync(join(dir, "online"), "");
+    prepareTokscale("9.9.9");
+    while (calls().length < 4) await Bun.sleep(5);
+    // Shares or reuses that lookup: nothing is probed twice.
+    expect(await fetchUsage("9.9.9")).toEqual([]);
+    expect(calls().slice(3)).toEqual(["bun x tokscale@9.9.9 --version", "bun x tokscale@9.9.9 usage --json"]);
+  } finally {
+    process.env["PATH"] = path;
+  }
 });

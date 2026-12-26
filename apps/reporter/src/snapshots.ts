@@ -47,11 +47,18 @@ export function snapshotDayDigests(snapshot: MachineSnapshot): [number, string][
   return days;
 }
 
+/** The first scan parses a machine's whole history, and tokscale saves none of
+ * that work if it is killed: with a long history on a cold disk, a limit it
+ * does not meet makes every retry start over. Later scans read its cache. */
+const SCAN_TIMEOUTS = { first: 300_000, later: 90_000 };
+
 interface SnapshotDeps {
   now?: () => number;
   scan?: (sinceMs: number) => Promise<string>;
   check?: () => Promise<string | null>;
   ttlMs?: number;
+  /** Exporter limits, shortened in tests. */
+  scanTimeouts?: { first: number; later: number };
   fingerprint?: () => Promise<string | null>;
   /** Which providers are self-hosted; read before every scan, since harness
    * configs change without touching any transcript. */
@@ -315,8 +322,9 @@ export class MachineSnapshots {
       return this.latest;
     }
     const startedAtMs = this.now();
+    const { first, later } = this.deps.scanTimeouts ?? SCAN_TIMEOUTS;
     const rows = parseEventsJsonl(
-      await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, 90_000)))(0),
+      await (this.deps.scan ?? ((since) => fetchEventsJsonl(since, this.latest ? later : first)))(0),
     );
     const events = exportRowsToMachineInputs(rows, this.pin, local?.isLocal).sort(
       (a, b) =>
