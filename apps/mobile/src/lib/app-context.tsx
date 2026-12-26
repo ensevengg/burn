@@ -13,10 +13,10 @@ import {
 } from "./direct";
 import { removeEnvironmentLocal } from "../data/repository";
 import {
-  advanceSyncGeneration, coalesce, subscribeMirrorChanges, subscribePullProgress, type MirrorChange,
+  advanceSyncGeneration, mirrorRefetcher, subscribeMirrorChanges, subscribePullProgress, type MirrorChange,
 } from "./sync-state";
 
-const EVENT_REFETCH_MS = 900;
+const REFETCH_WINDOW_MS = 900;
 /** Pause between passes of a multi-pass backfill: long enough for a queued
  * refresh or tap to get in, short enough not to be most of the wait. */
 const BACKFILL_PAUSE_MS = 50;
@@ -117,23 +117,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [patchStatus]);
 
   useEffect(() => {
-    const invalidate = (kind: MirrorChange) => void queryClient.invalidateQueries({
-      predicate: (query) => kind === "events"
-        ? query.queryKey[0] !== "quotas" && query.queryKey[0] !== "machines" && query.queryKey[0] !== "systems"
-        : query.queryKey[0] === kind || (kind === "machines" && query.queryKey[0] === "systems"),
-    });
-    // A backfill commits a page every few hundred milliseconds, and every
-    // event screen re-reads its whole window per invalidation. The first
-    // change shows at once; the rest arrive together, at most once a window.
-    const eventRefetch = coalesce(() => invalidate("events"), EVENT_REFETCH_MS);
+    const refetcher = mirrorRefetcher((family) => void queryClient.invalidateQueries({
+      predicate: ({ queryKey: [key] }) => family === "events"
+        ? key !== "quotas" && key !== "machines" && key !== "systems"
+        : key === family,
+    }), REFETCH_WINDOW_MS);
     const unsubscribe = subscribeMirrorChanges((changedDb, kind) => {
-      if (changedDb !== db) return;
-      if (kind === "events") eventRefetch.request();
-      else invalidate(kind);
+      if (changedDb === db) refetcher.changed(kind);
     });
     return () => {
       unsubscribe();
-      eventRefetch.cancel();
+      refetcher.flush();
     };
   }, [db, queryClient]);
 

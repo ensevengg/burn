@@ -11,6 +11,7 @@ import {
   CONTROL_HEADER,
   CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
+  eventPageCursor,
   EVENT_EXPORT_SCHEMA,
   PEER_DISCOVERY_CAPABILITY,
   POWER_MODE_CAPABILITY,
@@ -386,7 +387,7 @@ export function createLiveFetch(
           }
           const nextCursor =
             offset + events.length < count
-              ? `${snapshot.id}:${sinceMs}:${offset + events.length}${newestFirst ? ":desc" : ""}`
+              ? eventPageCursor(snapshot.id, sinceMs, offset + events.length, newestFirst ? "desc" : "asc")
               : null;
           return respond(
             req,

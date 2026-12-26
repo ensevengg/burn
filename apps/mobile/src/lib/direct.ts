@@ -5,9 +5,11 @@ import {
   mergeQuota,
   retireUnreportedQuotas,
   mergeMetrics,
+  preparePeerEvents,
   resetReconciledSessions,
   trackReconciledSessions,
 } from "./mirror-writes";
+import { planChangedDays, rangeCursor, type ChangedDaysPlan } from "./changed-days";
 /** Machines are the backend (ADR 0003). Each registry endpoint supplies
  * validated event pages and independent quotas. The phone stores per-machine
  * scan-start cursors, atomically commits page continuation, and periodically
@@ -15,8 +17,10 @@ import {
 import {
   CACHE_SAVINGS_CAPABILITY,
   DAY_DIGESTS_CAPABILITY,
+  DAY_MS,
   LIVE_OVERLAP_MS,
   earliestChangedDayMs,
+  eventPageCursor,
   httpLiveApiFor,
   validateLiveApi,
   LiveError,
@@ -24,7 +28,6 @@ import {
   type MachineQuotaInput,
 } from "@burn/sync-api";
 import type { SQLiteDatabase } from "expo-sqlite";
-import { invalidateEventCache } from "../data/repository";
 import { withWriteLock } from "./writelock";
 import { cancelPass, requestPull, type Round } from "./pull-pass";
 import { syncGeneration, publishMirrorChange } from "./sync-state";
@@ -99,6 +102,8 @@ export interface DirectPullOptions {
   /** Test seam. */
   apiFor?: (endpoint: string) => LiveApi;
   now?: () => number;
+  /** Rows per event page. Test seam. */
+  pageRows?: number;
 }
 
 type ChannelResult = { count: number; error: string | null };
@@ -153,6 +158,28 @@ function fullHashKey(envId: string): string {
  * the digests of the snapshot a reconciliation in progress is downloading. */
 function digestsKey(envId: string, pending = false): string {
   return `direct_digests_${pending ? "pending_" : ""}${envId}`;
+}
+
+/** Caller owns the transaction. Rows of `days` were just overwritten with
+ * different content, so the last completed reconciliation no longer vouches
+ * for them: should the machine go back to the content it held then (a pricing
+ * hiccup, a provider override undone), its digests and hash would match again
+ * while the mirror keeps the content in between. The day a moved row left is
+ * withdrawn by the `usage_events_left_day` trigger (db.ts). */
+async function forgetProof(db: SQLiteDatabase, envId: string, days: Iterable<number>): Promise<void> {
+  await kvDelete(db, fullHashKey(envId));
+  const raw = (
+    await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [digestsKey(envId)])
+  )?.value;
+  if (!raw) return;
+  const held: Record<string, string> = JSON.parse(raw);
+  let dropped = false;
+  for (const day of days) {
+    if (held[String(day)] === undefined) continue;
+    delete held[String(day)];
+    dropped = true;
+  }
+  if (dropped) await kvSetString(db, digestsKey(envId), JSON.stringify(held));
 }
 
 /** Resolves after `ms`, or as soon as `signal` aborts. */
@@ -475,7 +502,6 @@ export async function addDirectMachine(
       );
       assertActive();
     });
-    invalidateEventCache(db);
   });
   publishMirrorChange(db, "machines");
   return { id, slug: ping.slug, displayName: ping.displayName };
@@ -524,7 +550,6 @@ export async function removeDirectMachine(
         await kvDelete(db, key);
       await forgetReconciliation(db, environmentId);
     });
-    invalidateEventCache(db);
   });
   lastChannels.get(db)?.delete(environmentId);
   publishMirrorChange(db, "machines");
@@ -554,6 +579,7 @@ async function pullDirectUnlocked(
 ): Promise<DirectPullStatus[]> {
   const { signal: probeSignal, assertActive } = round;
   const now = options.now ?? Date.now;
+  const pageRows = options.pageRows ?? 1000;
   assertActive();
   const pending = options.continuation
     ? new Set(
@@ -813,6 +839,11 @@ async function pullDirectUnlocked(
             reconciliation: boolean;
             parserVersion?: string;
             savings?: boolean;
+            /** Set while only changed days are being downloaded. `since` and
+             * `cursor` then open the equivalent single window on the same
+             * snapshot, which is what an app that does not know this field
+             * (or a phone whose digests moved on) falls back to. */
+            days?: ChangedDaysPlan;
           } | null = progressRaw ? JSON.parse(progressRaw) : null;
           // Rows cached without cache savings need one pass over everything,
           // including days whose digests and hashes look settled. Progress
@@ -855,12 +886,25 @@ async function pullDirectUnlocked(
               now() - lastFull >= 86_400_000);
           // A reconciliation need not re-download days the machine has not
           // touched. The machine lists a digest per UTC day; the days this
-          // phone already holds at the same digest are skipped by starting
-          // the window at the earliest day that differs. An explicit full
+          // phone already holds at the same digest are skipped, by starting
+          // the window at the earliest day that differs and, where that skips
+          // at least a page more, by downloading only the days that differ
+          // from the very snapshot the digests describe. An explicit full
           // refresh, a parser change, a savings backfill, a clock rollback and
           // a first sync still start from zero. The digests are fetched either way, to be kept
           // once this reconciliation completes.
           let digestSince: number | null = null;
+          let plan: ChangedDaysPlan | null = null;
+          let planSnapshotId: string | undefined;
+          if (progress?.days && !reparse) {
+            const listedRaw = (
+              await db.getFirstAsync<{ value: string }>("select value from kv where key=?", [
+                digestsKey(machine.id, true),
+              ])
+            )?.value;
+            // The digests this plan was made from must still be the pending ones.
+            if (listedRaw && JSON.parse(listedRaw).snapshotId === progress.snapshotId) plan = progress.days;
+          }
           if (
             reconciliation &&
             !progress &&
@@ -880,6 +924,9 @@ async function pullDirectUnlocked(
               const held: Record<string, string> | null = heldRaw ? JSON.parse(heldRaw) : null;
               if (!options.full && !reparse && !savingsBackfill && !rolledBack && stored !== null && held !== null)
                 digestSince = earliestChangedDayMs(held, listed.days);
+              if (held !== null && digestSince !== null)
+                plan = await planChangedDays(db, machine.id, held, listed, digestSince, pageRows);
+              if (plan) planSnapshotId = listed.snapshotId;
               await withWriteLock(async () => {
                 assertActive();
                 await kvSetString(
@@ -892,6 +939,8 @@ async function pullDirectUnlocked(
               assertActive();
               // Digests only save work; without them the window is the whole history.
               digestSince = null;
+              plan = null;
+              planSnapshotId = undefined;
               await withWriteLock(async () => {
                 assertActive();
                 await kvDelete(db, digestsKey(machine.id, true));
@@ -922,31 +971,45 @@ async function pullDirectUnlocked(
                   )
                 )?.value
               : undefined;
-          let cursor = progress?.cursor;
+          let cursor = plan?.cursor ?? progress?.cursor;
           let scanStartedAtMs: number | null =
             progress?.scanStartedAtMs ?? null;
-          let snapshotId = progress?.snapshotId;
+          let snapshotId = progress?.snapshotId ?? planSnapshotId;
           let contentHash = progress?.contentHash;
           // One snapshot serves the whole pass, so its rows share one parser.
           let parserVersion = progress?.parserVersion;
           let pulled = 0;
           let scanMs: number | null = null;
           let restarted = false;
+          let firstSnapshotPage = !progress;
           const seenCursors = new Set<string>();
+          /** Back to the first page of the whole window, on a new snapshot. */
+          const restart = () => {
+            restarted = true;
+            plan = null;
+            cursor = undefined;
+            scanStartedAtMs = null;
+            snapshotId = undefined;
+            // The replacement snapshot alone decides what is superseded.
+            parserVersion = undefined;
+            firstSnapshotPage = true;
+            seenCursors.clear();
+          };
           for (
             let pageNumber = 0;
             pageNumber < (options.maxPages ?? 8);
             pageNumber++
           ) {
             assertActive();
+            const range: ChangedDaysPlan["ranges"][number] | undefined = plan?.ranges[0];
             const timeout = withTimeout(
               probeSignal,
               options.eventsTimeoutMs ?? 120_000,
             );
             let page;
             try {
-              page = await api.events(since, timeout.signal, {
-                limit: 1000,
+              page = await api.events(range ? range[0] : since, timeout.signal, {
+                limit: pageRows,
                 // Newest rows land first, so recent usage is visible before an
                 // initial backfill or daily reconciliation reaches old history.
                 order: "desc",
@@ -966,18 +1029,14 @@ async function pullDirectUnlocked(
             } catch (err) {
               if (
                 err instanceof LiveError &&
-                err.status === 410 &&
+                // The phone composes a plan's first cursors itself; a reporter
+                // that rejects one gets the ordinary window instead.
+                (err.status === 410 || (range && err.status === 400)) &&
                 cursor &&
                 !restarted
               ) {
                 assertActive();
-                restarted = true;
-                cursor = undefined;
-                scanStartedAtMs = null;
-                snapshotId = undefined;
-                // The replacement snapshot alone decides what is superseded.
-                parserVersion = undefined;
-                seenCursors.clear();
+                restart();
                 pageNumber--;
                 continue;
               }
@@ -988,6 +1047,11 @@ async function pullDirectUnlocked(
             assertActive();
             if (page.slug !== undefined && page.slug !== machine.slug)
               throw new LiveError("Event page identity mismatch");
+            if (range && page.snapshotId !== snapshotId) {
+              restart();
+              pageNumber--;
+              continue;
+            }
             if (snapshotId && page.snapshotId !== snapshotId)
               throw new LiveError("Event snapshot changed during backfill");
             if (!cursor) aged = page.aged ? ping.serverNowMs : undefined;
@@ -999,26 +1063,41 @@ async function pullDirectUnlocked(
             contentHash = page.contentHash;
             parserVersion = page.events[0]?.parserVersion ?? parserVersion;
             // One snapshot serves a pass, so any page speaks for all of them.
-            const carriesSavings = since === 0 && page.events[0]?.cacheSavings !== undefined;
-            const done = !page.nextCursor;
-            const firstSnapshotPage = cursor === undefined;
-            if (page.nextCursor && seenCursors.has(page.nextCursor))
+            const carriesSavings = since === 0 && !range && page.events[0]?.cacheSavings !== undefined;
+            // An ascending page may run past its range into days this phone
+            // already holds; those rows are dropped unread.
+            const until = range?.[1] ?? null;
+            const events = until === null ? page.events : page.events.filter((e) => e.occurredAtMs < until);
+            let nextCursor = page.nextCursor;
+            let nextPlan = plan;
+            if (plan && (!nextCursor || events.length < page.events.length)) {
+              const ranges = plan.ranges.slice(1);
+              nextCursor = ranges[0] ? rangeCursor(snapshotId!, ranges[0]) : null;
+              nextPlan = { cursor: "", ranges };
+            }
+            if (nextPlan && nextCursor) nextPlan = { ...nextPlan, cursor: nextCursor };
+            const done = !nextCursor;
+            if (nextCursor && seenCursors.has(nextCursor))
               throw new LiveError("Repeated event page cursor");
             let changed = 0;
+            const prepared = preparePeerEvents(machine.id, machine.slug, events);
             await withWriteLock(async () => {
               assertActive();
               await db.withTransactionAsync(async () => {
                 changed = await mergePeerEvents(
                   db,
-                  machine.id,
-                  machine.slug,
-                  page.events,
+                  prepared,
                   assertActive,
                   reconciliation,
                 );
+                if (changed)
+                  await forgetProof(
+                    db, machine.id,
+                    new Set(events.map((e) => Math.floor(e.occurredAtMs / DAY_MS))),
+                  );
                 if (reconciliation) {
                   if (firstSnapshotPage) await resetReconciledSessions(db, machine.id);
-                  await trackReconciledSessions(db, machine.id, page.events);
+                  await trackReconciledSessions(db, machine.id, events);
                 }
                 if (done) {
                   await kvSetString(
@@ -1092,7 +1171,7 @@ async function pullDirectUnlocked(
                     progressKey,
                     JSON.stringify({
                       since,
-                      cursor: page.nextCursor,
+                      cursor: nextPlan ? eventPageCursor(snapshotId!, since, 0, "desc") : nextCursor,
                       scanStartedAtMs,
                       snapshotId,
                       contentHash,
@@ -1100,16 +1179,15 @@ async function pullDirectUnlocked(
                       reconciliation,
                       parserVersion,
                       savings: carriesSavings,
+                      ...(nextPlan ? { days: nextPlan } : {}),
                     }),
                   );
                 }
                 assertActive();
               });
-              // Reconciliation and overlap pages are mostly unchanged; only
-              // committed changes may evict caches and refetch event screens.
-              if (changed) invalidateEventCache(db);
             });
             pulled += changed;
+            // Most reconciliation and overlap pages change nothing: no refetch.
             if (changed) publishMirrorChange(db, "events");
             if (done) {
               await withWriteLock(async () => {
@@ -1122,8 +1200,10 @@ async function pullDirectUnlocked(
               publishMirrorChange(db, "machines");
               return { pulled, scanMs, hasMore: false, aged };
             }
-            seenCursors.add(page.nextCursor!);
-            cursor = page.nextCursor!;
+            firstSnapshotPage = false;
+            seenCursors.add(nextCursor!);
+            cursor = nextCursor!;
+            plan = nextPlan;
           }
           return { pulled, scanMs, hasMore: true, aged: undefined };
         })().then((result) => {

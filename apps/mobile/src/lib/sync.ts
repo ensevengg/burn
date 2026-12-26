@@ -1,6 +1,5 @@
 /** Bundled demo seeding uses the same local mirror as machine sync. */
 import { machineMetricId, quotaMirrorKey, TOKSCALE_PIN } from "@burn/sync-api";
-import { invalidateEventCache } from "../data/repository";
 import { kvSet, wipeForReseed, type SQLiteDatabase } from "./db";
 import { withWriteLock } from "./writelock";
 import { generateDemoDataset } from "../data/demo-generator";
@@ -101,7 +100,4 @@ async function seedDemoDataUnlocked(db: SQLiteDatabase): Promise<void> {
     }
     await kvSet(db, "mode", "demo");
   });
-  // Post-commit eviction, still inside the seed's write lock — same contract
-  // as resetDb and removeEnvironmentLocal.
-  invalidateEventCache(db);
 }

@@ -132,6 +132,33 @@ export function resample(values: readonly number[], n: number): number[] {
 }
 
 /**
+ * Indices of at most `max` samples that draw the same shape. The first and
+ * last samples stay, and each bucket between them keeps its lowest and
+ * highest, so a spike of a single sample still shows. Indices rather than
+ * values, so every kept sample can be drawn where it was measured.
+ */
+export function thinIndices(values: readonly number[], max: number): number[] {
+  const n = values.length;
+  if (n <= max) return values.map((_, i) => i);
+  const buckets = Math.max(1, Math.floor((max - 2) / 2));
+  const kept = [0];
+  for (let b = 0; b < buckets; b++) {
+    const from = 1 + Math.floor((b * (n - 2)) / buckets);
+    const to = 1 + Math.floor(((b + 1) * (n - 2)) / buckets);
+    let lo = from;
+    let hi = from;
+    for (let i = from + 1; i < to; i++) {
+      if (values[i]! < values[lo]!) lo = i;
+      if (values[i]! > values[hi]!) hi = i;
+    }
+    kept.push(Math.min(lo, hi));
+    if (lo !== hi) kept.push(Math.max(lo, hi));
+  }
+  kept.push(n - 1);
+  return kept;
+}
+
+/**
  * Monotone cubic (Fritsch–Carlson) path through the points. Unlike
  * Catmull-Rom it never overshoots, so a spike next to an idle day cannot dip
  * the line below zero.

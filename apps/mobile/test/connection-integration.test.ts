@@ -242,7 +242,7 @@ test("a daily reconciliation of an active machine downloads only from the earlie
   const sinceOf = (from: number) =>
     requests.slice(from).filter((url) => url.includes("/live/events")).map((url) => Number(new URL(url).searchParams.get("since")));
   const rowsWritten = () =>
-    fx.writes.filter((write) => write.sql.includes("insert into usage_events")).reduce((sum, write) => sum + write.count / 28, 0);
+    fx.writes.reduce((sum, write) => sum + write.rows, 0);
   const count = async () => ((await fx.db.getFirstAsync("select count(*) as n from usage_events")) as { n: number }).n;
   try {
     const machine = await addDirectMachine(fx.db, server.url, { now: () => clock });

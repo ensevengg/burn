@@ -349,8 +349,12 @@ export class MachineSnapshots {
     this.latest = snapshot;
     this.history.set(snapshot.id, { snapshot, touchedAt: this.now() });
     while (this.history.size > 3) {
+      // Snapshots touched before the clock was set back carry later stamps
+      // than this one; unclamped, the snapshot just taken would be the oldest
+      // and every phone's second page would find it gone.
+      const now = this.now();
       const oldest = [...this.history].sort(
-        (a, b) => a[1].touchedAt - b[1].touchedAt,
+        (a, b) => Math.min(a[1].touchedAt, now) - Math.min(b[1].touchedAt, now),
       )[0];
       if (oldest) this.history.delete(oldest[0]);
     }

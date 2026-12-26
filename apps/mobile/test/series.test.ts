@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { SeriesBucket } from "../src/data/repository";
 import { bucketKey, bucketTitle } from "../src/lib/format";
-import { bucketKeysBetween, fillSeries, monotonePath, resample, rollupYears } from "../src/lib/series";
+import { bucketKeysBetween, fillSeries, monotonePath, resample, rollupYears, thinIndices } from "../src/lib/series";
 
 const IST = "Asia/Kolkata";
 const NY = "America/New_York";
@@ -91,4 +91,52 @@ test("monotone path never overshoots the data range", () => {
   const yValues = numbers.filter((_, i) => i % 2 === 1);
   expect(Math.max(...yValues)).toBeLessThanOrEqual(100);
   expect(Math.min(...yValues)).toBeGreaterThanOrEqual(0);
+});
+
+describe("thinIndices", () => {
+  const day = Array.from({ length: 2880 }, (_, i) => 50 + 10 * Math.sin(i / 90));
+
+  test("series that already fit are untouched, including empty and single-sample ones", () => {
+    expect(thinIndices([], 144)).toEqual([]);
+    expect(thinIndices([42], 144)).toEqual([0]);
+    expect(thinIndices([3, 1, 2], 144)).toEqual([0, 1, 2]);
+    expect(thinIndices(day.slice(0, 144), 144)).toEqual(day.slice(0, 144).map((_, i) => i));
+  });
+
+  test("one-sample extremes survive wherever they fall, with the endpoints, in order", () => {
+    for (let at = 1; at < day.length - 2; at += 7) {
+      const values = [...day];
+      values[at] = 99;
+      values[at + 1] = 1;
+      const kept = thinIndices(values, 144);
+      expect(kept.length).toBeLessThanOrEqual(144);
+      expect(kept).toContain(at);
+      expect(kept).toContain(at + 1);
+      expect(kept[0]).toBe(0);
+      expect(kept.at(-1)).toBe(values.length - 1);
+      expect(kept.every((index, i) => i === 0 || index > kept[i - 1]!)).toBe(true);
+    }
+  });
+
+  test("the drawn range matches the full series at every length just past the limit", () => {
+    for (let n = 145; n < 600; n++) {
+      const values = Array.from({ length: n }, (_, i) => (i * 7919) % 101);
+      const kept = thinIndices(values, 144).map((i) => values[i]!);
+      expect(kept.length).toBeLessThanOrEqual(144);
+      expect(kept.every((value) => value !== undefined)).toBe(true);
+      expect([Math.min(...kept), Math.max(...kept)]).toEqual([Math.min(...values), Math.max(...values)]);
+    }
+  });
+
+  test("a flat series and one with missing readings removed keep their shape", () => {
+    expect(thinIndices(new Array<number>(2880).fill(5), 144).length).toBeLessThanOrEqual(144);
+    const sensor = day.map((value, i) => (i % 3 === 0 || (i > 900 && i < 1500) ? null : value));
+    sensor[1501] = 97;
+    // The tile drops nulls before drawing, so positions count readings, not time.
+    const readings = sensor.flatMap((value) => (value === null ? [] : [value]));
+    const kept = thinIndices(readings, 144).map((i) => readings[i]!);
+    expect(kept).toContain(97);
+    expect(kept[0]).toBe(readings[0]!);
+    expect(kept.at(-1)).toBe(readings.at(-1)!);
+  });
 });

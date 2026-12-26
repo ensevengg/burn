@@ -135,6 +135,22 @@ export function earliestChangedDayMs(
   return earliest === null ? null : Math.max(0, earliest) * DAY_MS;
 }
 
+/**
+ * An event page cursor: `<snapshot>:<since>:<offset>`, plus `:desc` for a
+ * newest-first window. Offset 0 names a window's first page, which lets the
+ * phone open a window on one particular snapshot (the one a digest list
+ * describes) instead of whichever is newest; the reporter answers 410 once
+ * that snapshot is gone. Deployed phones and reporters rely on this format.
+ */
+export function eventPageCursor(
+  snapshotId: string,
+  sinceMs: number,
+  offset: number,
+  order: "asc" | "desc",
+): string {
+  return `${snapshotId}:${sinceMs}:${offset}${order === "desc" ? ":desc" : ""}`;
+}
+
 export interface LiveMetricsPage {
   generatedAt: string;
   metrics: MachineMetricInput[];
