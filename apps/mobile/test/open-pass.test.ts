@@ -3,15 +3,16 @@ import {
   LiveError, LiveUnreachableError, type LiveApi, type LiveEventsPage, type LiveQuotasPage, type MachineEventInput,
 } from "@burn/sync-api";
 import {
-  addDirectMachine, cancelDirectPull, directEnvId, pullDirectFromMachines, removeDirectMachine, type DirectPullOptions,
+  addDirectMachine, cancelDirectPull, directEnvId, followUpDirectPull, pullDirectFromMachines, removeDirectMachine, type DirectPullOptions,
 } from "../src/lib/direct";
 import { advanceSyncGeneration, subscribePullProgress } from "../src/lib/sync-state";
 import { mirrorFixture } from "./mirror-fixture";
 
 const T0 = Date.parse("2026-12-01T00:00:00Z");
 
-type Channel = "ping" | "events" | "quotas" | "metrics";
+type Channel = "ping" | "events" | "quotas" | "metrics" | "scan";
 type Answer = "go" | "fail";
+const IDLE: Record<Channel, number> = { ping: 0, events: 0, quotas: 0, metrics: 0, scan: 0 };
 
 /** A machine whose every answer can be held back and released by hand. */
 class FakeMachine {
@@ -20,16 +21,20 @@ class FakeMachine {
   pageRows = 1000;
   scans = T0;
   quotas = (): LiveQuotasPage => ({ generatedAt: new Date(this.scans).toISOString(), quotas: [] });
-  calls: Record<Channel, number> = { ping: 0, events: 0, quotas: 0, metrics: 0 };
+  calls: Record<Channel, number> = { ...IDLE };
   sinces: number[] = [];
-  running: Record<Channel, number> = { ping: 0, events: 0, quotas: 0, metrics: 0 };
-  peak: Record<Channel, number> = { ping: 0, events: 0, quotas: 0, metrics: 0 };
+  running: Record<Channel, number> = { ...IDLE };
+  peak: Record<Channel, number> = { ...IDLE };
+  /** Set: serves this many rows, scanned then, like a reporter's warm snapshot. */
+  warm: { rows: number; at: number } | null = null;
+  /** Requests a follow-up has open: background work the pill does not show. */
+  quiet = 0;
   private down = false;
   private readonly held = new Map<Channel, ((answer: Answer) => void)[]>();
   constructor(readonly slug: string) {}
   get id() { return directEnvId(this.slug); }
   get url() { return `http://${this.slug}:8787`; }
-  get busy() { return Object.values(this.running).some((n) => n > 0); }
+  get busy() { return Object.values(this.running).reduce((a, b) => a + b) > this.quiet; }
   hold(...channels: Channel[]) { for (const channel of channels) this.held.set(channel, this.held.get(channel) ?? []); }
   waiting(channel: Channel) { return this.held.get(channel)?.length ?? 0; }
   release(channel: Channel, answer: Answer = "go", keepHolding = false) {
@@ -55,7 +60,10 @@ class FakeMachine {
     }
     this.scans += 1000;
   }
-  private async answer<T>(channel: Channel, signal: AbortSignal | undefined, value: () => T): Promise<T> {
+  scan() { this.warm = { rows: this.rows.length, at: this.scans }; }
+  private async answer<T>(channel: Channel, signal: AbortSignal | undefined, value: () => T, quiet = false): Promise<T> {
+    if (signal?.aborted) throw new LiveUnreachableError("aborted");
+    if (quiet) this.quiet++;
     this.calls[channel]++;
     this.peak[channel] = Math.max(this.peak[channel], ++this.running[channel]);
     try {
@@ -72,31 +80,39 @@ class FakeMachine {
       if (signal?.aborted) throw new LiveUnreachableError("aborted");
       return taken;
     } finally {
+      if (quiet) this.quiet--;
       this.running[channel]--;
     }
   }
-  api(): LiveApi {
+  api(quiet = false): LiveApi {
     return {
       ping: (signal) => this.answer("ping", signal, () => ({
         protocol: 1 as const, slug: this.slug, displayName: this.slug, hostGroup: null, osKind: "linux" as const, reporterVersion: "0.1.0",
         tokscaleVersion: "4.21.0", exportSchema: 1, reportingTimezone: "UTC", sinceMs: 0, serverNowMs: this.scans, capabilities: [],
-      })),
-      quotas: (signal) => this.answer("quotas", signal, () => this.quotas()),
-      metrics: (_since, signal) => this.answer("metrics", signal, () => ({ generatedAt: new Date(this.scans).toISOString(), metrics: [] })),
-      events: (since, signal, page = {}) => {
+      }), quiet),
+      quotas: (signal) => this.answer("quotas", signal, () => this.quotas(), quiet),
+      metrics: (_since, signal) => this.answer("metrics", signal, () => ({ generatedAt: new Date(this.scans).toISOString(), metrics: [] }), quiet),
+      events: async (since, signal, page = {}) => {
+        const old = () => this.warm !== null && page.after !== undefined && this.warm.at < page.after;
+        const aged = !page.cursor && page.acceptAged === true && old();
+        if (!page.cursor && !page.acceptAged && old()) await this.answer("scan", signal, () => this.scan(), quiet);
+        const held = this.warm?.rows ?? this.rows.length;
+        const at = this.warm?.at ?? this.scans;
+        if (page.limit === 1)
+          return { sinceMs: since, slug: this.slug, generatedAt: "", scanStartedAtMs: at, events: [], nextCursor: null, notModified: page.knownHash === `h${held}` };
         this.sinces.push(since ?? 0);
         return this.answer("events", signal, (): LiveEventsPage => {
-          const all = this.rows.filter((row) => row.occurredAtMs >= (since ?? 0)).reverse();
+          const all = this.rows.slice(0, held).filter((row) => row.occurredAtMs >= (since ?? 0)).reverse();
           const [count, from] = page.cursor ? page.cursor.split(":").map(Number) as [number, number] : [all.length, 0];
           const window = all.slice(all.length - count);
           const events = window.slice(from, from + this.pageRows);
           const next = from + events.length;
           return {
-            sinceMs: since, slug: this.slug, generatedAt: new Date(this.scans).toISOString(), scanStartedAtMs: this.scans,
-            events, nextCursor: next < count ? `${count}:${next}` : null, contentHash: `h${count}`,
+            sinceMs: since, slug: this.slug, generatedAt: new Date(this.scans).toISOString(), scanStartedAtMs: at, ...(aged ? { aged } : {}),
+            events, nextCursor: next < count ? `${count}:${next}` : null, contentHash: `h${held}`,
             snapshotId: `s${page.cursor ? count : all.length}`,
           };
-        });
+        }, quiet);
       },
     };
   }
@@ -117,7 +133,8 @@ async function setup(...slugs: string[]) {
   const machines = slugs.map((slug) => new FakeMachine(slug));
   const apiFor = (endpoint: string) => machines.find((machine) => machine.url === endpoint)!.api();
   for (const machine of machines) await addDirectMachine(fx.db, machine.url, { apiFor });
-  for (const machine of machines) for (const key of ["calls", "peak"] as const) machine[key] = { ping: 0, events: 0, quotas: 0, metrics: 0 };
+  for (const machine of machines) for (const key of ["calls", "peak"] as const) machine[key] = { ...IDLE };
+  const quietFor = (endpoint: string) => machines.find((machine) => machine.url === endpoint)!.api(true);
   const pill = { ids: [] as string[], settled: {} as Record<string, string>, begins: 0 };
   const doneTooEarly: string[] = [];
   const syncing = () => pill.ids.some((id) => pill.settled[id] === undefined);
@@ -135,10 +152,21 @@ async function setup(...slugs: string[]) {
   });
   const options: DirectPullOptions = { apiFor, now: () => T0 + 60_000, pingRetryDelayMs: 1, pingRetryWindowMs: 1 };
   const pull = (more: DirectPullOptions = {}) => pullDirectFromMachines(fx.db, { ...options, ...more });
+  /** What app-context does: aged answers are followed up as they come. */
+  const followUps: Promise<{ slug: string; pulledEvents: number }[]>[] = [];
+  const agedPull = (more: DirectPullOptions = {}) => pull({
+    acceptAged: true,
+    onAged: (id, after) => {
+      const next = followUpDirectPull(fx.db, id, { apiFor: quietFor, now: () => T0 + 60_000, pingRetryWindowMs: 1, after });
+      next.catch(() => {});
+      followUps.push(next);
+    },
+    ...more,
+  });
   const count = (machine: FakeMachine) =>
     (fx.native.query("select count(*) as n from usage_events where environment_id=?").get(machine.id) as { n: number }).n;
   const kv = (key: string) => (fx.native.query("select value from kv where key=?").get(key) as { value: string } | null)?.value ?? null;
-  return { fx, machines, pull, pill, syncing, doneTooEarly, count, kv, close: () => { unsubscribe(); fx.native.close(); } };
+  return { fx, machines, pull, agedPull, followUps, pill, syncing, doneTooEarly, count, kv, close: () => { unsubscribe(); fx.native.close(); } };
 }
 
 test("a refresh while an offline machine holds the pass open brings the answered machine's new rows", async () => {
@@ -225,7 +253,7 @@ test("repeated refreshes ask an answered machine once at a time", async () => {
   live.release("ping");
   off.goOffline();
   await Promise.all(pulls);
-  expect(live.calls).toEqual({ ping: 2, events: 2, quotas: 1, metrics: 1 });
+  expect(live.calls).toEqual({ ...IDLE, ping: 2, events: 2, quotas: 1, metrics: 1 });
   t.close();
 });
 
@@ -420,28 +448,141 @@ test("a full or continuation request never joins an open pass's answered machine
   t.close();
 });
 
+/** One machine never answers its ping; the other holds rows newer than its snapshot. */
+async function agedBesideHung() {
+  const t = await setup("off", "live");
+  const [off, live] = t.machines as [FakeMachine, FakeMachine];
+  live.add(3);
+  live.scan();
+  await t.agedPull();
+  await t.followUps[0];
+  t.followUps.length = 0;
+  live.add(2);
+  off.hold("ping");
+  for (const m of [off, live]) m.calls = { ...IDLE };
+  return { ...t, off, live };
+}
+
+test("an aged answer is followed up inside the open pass, before a hung machine settles", async () => {
+  const t = await agedBesideHung();
+  t.live.hold("quotas");
+  const first = t.agedPull();
+  await until(() => t.count(t.live) === 5);
+  expect(t.off.running.ping).toBe(1);
+  // Not progress, and no second quota or health read.
+  expect(t.pill.begins).toBe(2);
+  expect(t.pill.settled[t.live.id]).toBeUndefined();
+  t.live.release("quotas");
+  expect(await t.followUps[0]).toMatchObject([{ slug: "live", pulledEvents: 2 }]);
+  expect(t.pill.settled[t.live.id]).toBe("live");
+  expect(t.live.calls).toMatchObject({ quotas: 1, metrics: 1, events: 2 });
+  t.off.goOffline();
+  expect((await first).map((s) => s.state)).toEqual(["offline", "live"]);
+  expect(t.followUps).toHaveLength(1);
+  expect(t.live.peak.events).toBe(1);
+  expect(t.doneTooEarly).toEqual([]);
+  t.close();
+});
+
+for (const during of ["wait", "pull"] as const)
+  test(`a refresh during the follow-up's ${during} brings rows written after it began, one window at a time`, async () => {
+    const t = await agedBesideHung();
+    t.live.hold(during === "wait" ? "scan" : "events");
+    const first = t.agedPull();
+    if (during === "wait") await until(() => t.live.waiting("scan") === 1);
+    else {
+      await until(() => t.live.waiting("events") === 1);
+      t.live.release("events", "go", true);
+      // The follow-up's own window is now the one held.
+      await until(() => t.live.calls.ping === 2 && t.live.waiting("events") === 1);
+    }
+    t.live.add(4);
+    const refreshes = [t.agedPull(), t.agedPull(), t.agedPull({ environmentId: t.live.id })];
+    await tick();
+    t.live.release(during === "wait" ? "scan" : "events");
+    await until(() => t.count(t.live) === 9);
+    await Promise.all(t.followUps);
+    expect(t.off.running.ping).toBe(1);
+    expect(t.live.peak.events).toBe(1);
+    expect(t.live.calls.quotas).toBe(1);
+    t.off.goOffline();
+    await Promise.all([first, ...refreshes]);
+    expect(t.syncing()).toBe(false);
+    expect(t.doneTooEarly).toEqual([]);
+    t.close();
+  });
+
+for (const how of ["reset", "removal"] as const)
+  for (const during of ["scan", "events"] as const)
+    test(`${how} cancels a follow-up inside the open pass (${during})`, async () => {
+      const t = await agedBesideHung();
+      if (during === "scan") t.live.hold("scan");
+      const first = t.agedPull({ onAged: (id, after) => {
+        if (during === "events") t.live.hold("events");
+        t.followUps.push(followUpDirectPull(t.fx.db, id, { apiFor: () => t.live.api(true), after }));
+      } });
+      const outcomes = Promise.allSettled([first, until(() => t.followUps.length === 1).then(() => t.followUps[0])]);
+      await until(() => t.live.waiting(during) === 1);
+      advanceSyncGeneration(t.fx.db);
+      cancelDirectPull(t.fx.db);
+      if (how === "removal") await removeDirectMachine(t.fx.db, t.live.id);
+      t.live.release(during);
+      t.off.release("ping");
+      expect((await outcomes)[0]!.status).toBe("rejected");
+      expect(t.count(t.live)).toBe(how === "removal" ? 0 : 3);
+      const next = await t.agedPull();
+      expect(next.map((s) => s.slug)).toEqual(how === "removal" ? ["off"] : ["live", "off"].sort().reverse());
+      t.close();
+    });
+
+test("an aged machine with history left is followed up once its backfill is complete", async () => {
+  const t = await setup("off", "live");
+  const [off, live] = t.machines as [FakeMachine, FakeMachine];
+  live.pageRows = 10;
+  live.add(25);
+  live.scan();
+  live.add(1);
+  off.hold("ping");
+  const first = t.agedPull({ maxPages: 2 });
+  await until(() => t.pill.settled[live.id] === "live");
+  expect(t.agedPull({ maxPages: 2 })).toBe(first);
+  await tick();
+  expect(t.followUps).toHaveLength(0);
+  off.goOffline();
+  expect((await first)[1]!.hasMore).toBe(true);
+  expect((await t.agedPull({ continuation: true }))[0]!.hasMore).toBe(false);
+  expect(t.count(live)).toBe(25);
+  await t.followUps[0];
+  expect(t.count(live)).toBe(26);
+  expect(live.peak.events).toBe(1);
+  t.close();
+});
+
 test("random refreshes, failures and cancellations: one event window at a time, no lost rows, an honest pill", async () => {
   let seed = 7;
   const random = (n: number) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
-  for (let round = 0; round < 40; round++) {
+  for (let round = 0; round < 80; round++) {
+    // Every other round the machines answer from warm snapshots, followed up.
+    const aged = round % 2 === 1;
     const t = await setup("a", "b", "c");
-    const channels: Channel[] = ["ping", "events", "quotas", "metrics"];
-    for (const machine of t.machines) { machine.pageRows = 4; machine.add(1 + random(9)); }
+    const channels: Channel[] = ["ping", "events", "quotas", "metrics", ...(aged ? ["scan" as const] : [])];
+    const pull = aged ? t.agedPull : t.pull;
+    for (const machine of t.machines) { machine.pageRows = 4; machine.add(1 + random(9)); if (aged) machine.scan(); }
     const pulls: Promise<unknown>[] = [];
     const cursors = new Map<string, number>();
     for (let step = 0; step < 60; step++) {
       const machine = t.machines[random(3)]!;
       switch (random(7)) {
-        case 0: machine.hold(channels[random(4)]!); break;
-        case 1: case 2: machine.release(channels[random(4)]!, random(4) === 0 ? "fail" : "go"); break;
+        case 0: machine.hold(channels[random(channels.length)]!); break;
+        case 1: case 2: machine.release(channels[random(channels.length)]!, random(4) === 0 ? "fail" : "go"); break;
         case 3: machine.add(1 + random(3)); break;
         case 4: {
           const caller = new AbortController();
-          pulls.push(t.pull({ signal: caller.signal, ...(random(2) ? { environmentId: machine.id } : {}) }));
+          pulls.push(pull({ signal: caller.signal, ...(random(2) ? { environmentId: machine.id } : {}) }));
           if (random(3) === 0 && pulls.length > 1) setTimeout(() => caller.abort(), random(3));
           break;
         }
-        case 5: pulls.push(t.pull(random(3) === 0 ? { continuation: true } : {})); break;
+        case 5: pulls.push(pull(random(3) === 0 ? { continuation: true } : {})); break;
         default: await tick();
       }
       for (const pull of pulls) pull.catch(() => {});
@@ -454,7 +595,9 @@ test("random refreshes, failures and cancellations: one event window at a time, 
     const drain = setInterval(() => { for (const m of t.machines) for (const channel of channels) m.release(channel); }, 0);
     for (const outcome of await Promise.allSettled(pulls))
       if (outcome.status === "rejected") expect((outcome.reason as LiveError).message).toBe("direct pull cancelled");
-    for (let i = 0; i < 20 && (await t.pull({ maxPages: 50 })).some((s) => s.hasMore || s.state !== "live"); i++);
+    for (let i = 0; i < 20 && (await pull({ maxPages: 50 })).some((s) => s.hasMore || s.state !== "live"); i++);
+    // Whatever was still on its way arrives without another refresh.
+    for (let done = 0; done < t.followUps.length; done++) await t.followUps[done]!.catch(() => {});
     clearInterval(drain);
     for (const m of t.machines) {
       expect(t.count(m)).toBe(m.rows.length);
