@@ -522,6 +522,10 @@ export async function superviseLiveServer(
     deps?: Omit<LiveDeps, "config">;
     detect?: () => Promise<string | null>;
     pollMs?: number;
+    /** Address on Tailscale's own interface; injectable for tests. Only a hint
+     * to run `detect` now: the address bound always comes from `detect`. */
+    glance?: () => string | null;
+    glanceMs?: number;
     onBound?: (live: LiveServerHandle, tailnet: boolean) => void;
     /** Whether the listener still answers; injectable for tests. */
     selfCheck?: (url: string) => Promise<boolean>;
@@ -551,7 +555,7 @@ export async function superviseLiveServer(
   // adapter was not back yet): nothing is listening, so the next tick binds
   // again at once instead of waiting out two more failed self-checks.
   let down = false;
-  const watcher = setInterval(() => {
+  const look = () => {
     if (busy) return;
     busy = true;
     void (async () => {
@@ -576,16 +580,32 @@ export async function superviseLiveServer(
       if (!rebind) live.stop();
       live = next;
       down = false;
+      clearInterval(glancer);
       options.onBound?.(live, true);
     })()
       .catch((err) => console.warn(`[serve] could not move to the tailnet address: ${errorText(err)}`))
       .finally(() => (busy = false));
-  }, options.pollMs ?? 10_000);
+  };
+  const watcher = setInterval(look, options.pollMs ?? 10_000);
+  // Waiting on loopback, notice Tailscale's interface within a second instead
+  // of at the next poll. Reading the interfaces is cheap, unlike the CLI.
+  const glance = options.glance ?? tailnetAddress;
+  let glimpsed: string | null = null;
+  const glancer = setInterval(() => {
+    if (busy) return;
+    const seen = glance();
+    // Once per address: if the CLI disagrees or the bind fails, the poll
+    // carries on as before.
+    if (seen !== null && seen !== glimpsed) look();
+    glimpsed = seen;
+  }, options.glanceMs ?? 1_000);
+  if (first !== null) clearInterval(glancer);
   return {
     current: () => live,
     stop: () => {
       stopped = true;
       clearInterval(watcher);
+      clearInterval(glancer);
       live.stop();
     },
   };
