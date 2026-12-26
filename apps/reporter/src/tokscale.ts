@@ -140,8 +140,9 @@ export async function spawnRunner(
   runner: Runner,
   args: string[],
   timeoutMs: number,
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<{ stdout: string; stderr: string }> {
-  const { chunks, stderr } = await spawnRunnerChunks(runner, args, timeoutMs);
+  const { chunks, stderr } = await spawnRunnerChunks(runner, args, timeoutMs, options);
   // Decoded as a whole: a multibyte character may be split across chunks.
   return { stdout: Buffer.concat(chunks).toString("utf8"), stderr };
 }
@@ -152,11 +153,13 @@ export function spawnRunnerChunks(
   runner: Runner,
   args: string[],
   timeoutMs: number,
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<{ chunks: Buffer[]; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(runner.command, [...runner.prefix, ...args], {
       shell: false,
-      env: { ...process.env, NPM_CONFIG_YES: "true" },
+      env: { ...process.env, NPM_CONFIG_YES: "true", ...options.env },
+      ...(options.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
     });
     const chunks: Buffer[] = [];
     let stderr = "";
