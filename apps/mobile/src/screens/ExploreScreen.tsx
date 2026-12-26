@@ -111,7 +111,7 @@ export function ExploreScreen() {
               </View>
               {loading || tab === "sessions" ? (
                 <Text style={[type.muted, styles.summary, { color: C.faint }]}>
-                  {loading ? " " : count >= SESSION_LIMIT ? `Latest ${count} sessions` : `${count} ${noun} · most recent first`}
+                  {loading ? " " : count >= SESSION_LIMIT ? `Latest ${count} sessions` : `${count} ${noun}`}
                 </Text>
               ) : (
                 <TotalsLine lead={`${count} ${noun}`} tokens={totalTokens} cost={totalCost} />
