@@ -322,32 +322,48 @@ export interface DiscoveredMachine {
  * Other reporters on the tailnet that are not registered yet, as reported by
  * the machines that are (ADR 0005). Best effort and read-only: unreachable
  * machines and reporters without the endpoint simply contribute nothing.
+ * `onFound` gets each machine's new finds as it answers; the returned list, in
+ * the same order, waits for all of them, up to the timeout for one that is off.
  */
 export async function discoverPeerMachines(
   db: SQLiteDatabase,
-  options: { timeoutMs?: number; apiFor?: (endpoint: string) => LiveApi } = {},
+  options: {
+    timeoutMs?: number;
+    apiFor?: (endpoint: string) => LiveApi;
+    onFound?: (machines: DiscoveredMachine[]) => void;
+  } = {},
 ): Promise<DiscoveredMachine[]> {
   const registered = await listDirectMachines(db);
   const known = new Set(registered.map((machine) => machine.slug));
-  const lists = await Promise.all(
+  const found: DiscoveredMachine[] = [];
+  await Promise.all(
     registered.map(async (machine) => {
       const api = validateLiveApi(
         options.apiFor ? options.apiFor(machine.baseUrl) : httpLiveApiFor(machine.baseUrl, fetch),
       );
-      if (!api.peers) return [];
+      if (!api.peers) return;
       const timeout = withTimeout(undefined, options.timeoutMs ?? 4_000);
+      let peers: DiscoveredMachine[];
       try {
-        return (await api.peers(timeout.signal)).peers;
+        peers = (await api.peers(timeout.signal)).peers;
       } catch {
-        return [];
+        return;
       } finally {
         timeout.cancel();
       }
+      const fresh: DiscoveredMachine[] = [];
+      for (const peer of peers) {
+        if (known.has(peer.slug)) continue;
+        known.add(peer.slug);
+        fresh.push(peer);
+      }
+      if (fresh.length === 0) return;
+      fresh.sort((a, b) => a.displayName.localeCompare(b.displayName));
+      found.push(...fresh);
+      options.onFound?.(fresh);
     }),
   );
-  const found = new Map<string, DiscoveredMachine>();
-  for (const peer of lists.flat()) if (!known.has(peer.slug) && !found.has(peer.slug)) found.set(peer.slug, peer);
-  return [...found.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
+  return found;
 }
 
 /**
