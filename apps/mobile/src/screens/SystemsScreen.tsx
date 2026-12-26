@@ -175,8 +175,8 @@ export function SystemsScreen() {
                       {reason
                         ? `Last attempt: ${reason}`
                         : latest === undefined
-                          ? "No health samples yet. Update this machine's reporter, then keep its daemon running."
-                          : "The machine stopped answering; showing its last known samples."}
+                          ? "No health samples yet. Update its reporter."
+                          : "Stopped answering."}
                     </Text>
                   )}
                 </PressableScale>
