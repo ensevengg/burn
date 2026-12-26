@@ -4,7 +4,10 @@ import type { ThemeMode } from "./theme-context";
 
 const FADE_MS = 250;
 
-const launchTheme = requireOptionalNativeModule<{ setMode: (mode: ThemeMode) => void }>("BurnLaunchTheme");
+const launchTheme = requireOptionalNativeModule<{
+  setMode: (mode: ThemeMode) => void;
+  setLightNavigationBar: (light: boolean) => Promise<void>;
+}>("BurnLaunchTheme");
 
 /** Call before the first render, or the launch screen leaves on its own. */
 export function holdLaunchScreen(): void {
@@ -22,4 +25,9 @@ export function fadeLaunchScreen(): void {
  */
 export function setLaunchTheme(mode: ThemeMode): void {
   launchTheme?.setMode(mode);
+}
+
+/** Match the strip behind the phone's navigation buttons to the palette in use. */
+export function setNavigationBar(resolved: "light" | "dark"): void {
+  void launchTheme?.setLightNavigationBar(resolved === "light").catch(() => {});
 }

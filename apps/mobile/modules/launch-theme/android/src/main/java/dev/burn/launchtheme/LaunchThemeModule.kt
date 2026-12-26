@@ -2,6 +2,8 @@ package dev.burn.launchtheme
 
 import android.app.UiModeManager
 import android.os.Build
+import androidx.core.view.WindowCompat
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -27,5 +29,13 @@ class LaunchThemeModule : Module() {
         )
       }
     }
+
+    // Android colours the strip behind the navigation buttons once, when the
+    // app starts, and React Native only restyles the status bar.
+    AsyncFunction("setLightNavigationBar") { light: Boolean ->
+      appContext.currentActivity?.window?.let {
+        WindowCompat.getInsetsController(it, it.decorView).isAppearanceLightNavigationBars = light
+      }
+    }.runOnQueue(Queues.MAIN)
   }
 }

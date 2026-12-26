@@ -3,7 +3,7 @@ import { useColorScheme } from "react-native";
 import * as SQLite from "expo-sqlite";
 import { darkColors, lightColors, type ThemeColors } from "../theme";
 import { openDb, kvGet, kvSet } from "./db";
-import { setLaunchTheme } from "./launch";
+import { setLaunchTheme, setNavigationBar } from "./launch";
 
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -47,6 +47,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       mode === "system" ? (system === "light" ? "light" : "dark") : mode;
     return { C: resolved === "light" ? lightColors : darkColors, resolved, mode, setMode };
   }, [mode, system]);
+
+  useEffect(() => {
+    if (loaded) setNavigationBar(value.resolved);
+  }, [loaded, value.resolved]);
 
   // Render once after the persisted mode loads to avoid a light/dark flash.
   if (!loaded) return null;
