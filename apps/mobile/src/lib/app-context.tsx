@@ -77,7 +77,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const refreshCount = useRef(0);
   const backfillTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const continueSync = useRef<() => Promise<void>>(async () => {});
-  const followUp = useRef<(environmentId: string) => Promise<void>>(async () => {});
+  const followUp = useRef<(environmentId: string, after: number) => Promise<void>>(async () => {});
   const patchStatus = useCallback((patch: Partial<SyncStatus>) => {
     setStatus((current) => ({ ...current, ...patch }));
   }, []);
@@ -154,11 +154,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const epoch = lifecycle.current;
     try {
       const statuses = options.followUp && options.environmentId
-        ? await followUpDirectPull(db, options.environmentId, { active: () => NativeAppState.currentState === "active" })
+        ? await followUpDirectPull(db, options.environmentId, {
+            ...(options.after === undefined ? {} : { after: options.after }),
+            active: () => NativeAppState.currentState === "active",
+          })
         : await pullDirectFromMachines(db, { quotaFollowUpMs: QUOTA_FOLLOW_UP_MS, acceptAged: true, ...options });
       if (epoch !== lifecycle.current || (options.followUp && statuses.length === 0)) return;
       for (const status of statuses)
-        if (status.aged) void followUp.current(status.environmentId);
+        if (status.aged !== undefined) void followUp.current(status.environmentId, status.aged);
       if (statuses.some((s) => s.hasMore) && NativeAppState.currentState === "active") {
         if (backfillTimer.current) clearTimeout(backfillTimer.current);
         backfillTimer.current = setTimeout(() => {
@@ -189,7 +192,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [db, mode, patchStatus]);
   const sync = useCallback(() => pull(), [pull]);
   continueSync.current = () => pull({ continuation: true });
-  followUp.current = (environmentId) => pull({ environmentId, followUp: true });
+  followUp.current = (environmentId, after) => pull({ environmentId, followUp: true, after });
 
   useEffect(() => {
     if (mode !== "direct") return;

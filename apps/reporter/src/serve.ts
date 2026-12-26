@@ -107,6 +107,12 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+/** The `after` of an events or digests request; NaN when malformed. */
+function afterParam(url: URL): number | undefined {
+  const raw = url.searchParams.get("after");
+  return raw === null ? undefined : /^\d{1,15}$/.test(raw) ? Number(raw) : NaN;
+}
+
 function errorText(err: unknown): string {
   if (err instanceof TokscaleError) return err.message;
   return (err as Error).message ?? String(err);
@@ -226,7 +232,7 @@ export function createLiveFetch(
     });
   };
 
-  const pingPayload = async () => {
+  const pingPayload = async (receivedAt: number) => {
     const controls = control !== null && (await control.supported()) ? [POWER_MODE_CAPABILITY] : [];
     return {
       protocol: 1 as const,
@@ -252,7 +258,7 @@ export function createLiveFetch(
       exportSchema: EVENT_EXPORT_SCHEMA,
       reportingTimezone: deps.config.reportingTimezone,
       sinceMs: 0,
-      serverNowMs: now(),
+      serverNowMs: receivedAt,
     };
   };
 
@@ -261,9 +267,13 @@ export function createLiveFetch(
     if (path === POWER_MODE_PATH) return powerModeRoute(req, control);
     if (req.method !== "GET") return jsonResponse({ error: "GET only" }, 405);
     switch (path) {
-      case "/ping":
+      case "/ping": {
+        // Read before the scan this ping may start, which then counts as
+        // later than the pull (`after`).
+        const receivedAt = now();
         if (!req.headers.has(PROBE_HEADER)) snapshots.wake();
-        return jsonResponse(await pingPayload());
+        return jsonResponse(await pingPayload(receivedAt));
+      }
       case "/live/events": {
         try {
           const url = new URL(req.url);
@@ -300,10 +310,14 @@ export function createLiveFetch(
             return jsonResponse({ error: "invalid page order" }, 400);
           const newestFirst = (cursorOrder ?? orderParam) === "desc";
           const force = url.searchParams.get("force") === "1";
-          const aged = !parts && !force && url.searchParams.get("aged") === "ok" ? snapshots.aged() : null;
+          const acceptAged = url.searchParams.get("aged") === "ok";
+          const after = afterParam(url);
+          if (Number.isNaN(after)) return jsonResponse({ error: "invalid after timestamp" }, 400);
+          const aged = !parts && !force && acceptAged ? snapshots.aged(after) : null;
           const snapshot = parts
             ? snapshots.pageSnapshot(parts[0]!)
-            : (aged ?? (await snapshots.get(force)));
+            : (aged ??
+              (await (after === undefined || force ? snapshots.get(force) : snapshots.since(after))));
           if (!snapshot)
             return jsonResponse(
               { error: "snapshot expired; restart the window" },
@@ -406,8 +420,11 @@ export function createLiveFetch(
       }
       case "/live/digests": {
         try {
-          const aged = new URL(req.url).searchParams.get("aged") === "ok" ? snapshots.aged() : null;
-          const snapshot = aged ?? (await snapshots.get());
+          const url = new URL(req.url);
+          const after = afterParam(url);
+          if (Number.isNaN(after)) return jsonResponse({ error: "invalid after timestamp" }, 400);
+          const aged = url.searchParams.get("aged") === "ok" ? snapshots.aged(after) : null;
+          const snapshot = aged ?? (await (after === undefined ? snapshots.get() : snapshots.since(after)));
           return respond(req, {
             snapshotId: snapshot.id,
             contentHash: snapshot.contentHash,
