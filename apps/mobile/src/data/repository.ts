@@ -572,6 +572,11 @@ export async function queryWindowOverview(
  * since without it. Machines that read it themselves retire it on their pull. */
 export const QUOTA_METRIC_RETIRED_AFTER_MS = 60 * 60_000;
 
+/** A limit nobody has read for this long is hidden, not shown as stale: the
+ * tool is no longer used, or its login is gone. The row is kept, and the next
+ * reading brings the limit back. */
+export const QUOTA_HIDDEN_AFTER_MS = 7 * 86_400_000;
+
 /** The account a reading belongs to, for deciding a metric was withdrawn.
  * Providers without account ids share one key, so their plan separates two
  * accounts (e.g. two machines signed in to different Z.ai plans). */
@@ -580,11 +585,11 @@ function quotaAccountIdentity(r: Record<string, unknown>): string {
   return JSON.stringify([String(r["provider"]), key, key === NO_QUOTA_ACCOUNT ? (r["plan"] ?? null) : null]);
 }
 
-export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
+export async function queryQuotas(db: SQLiteDatabase, now = Date.now()): Promise<QuotaCard[]> {
   // A reading stamped later than now cannot be the freshest; it was written by
   // a machine whose clock ran ahead. It ranks behind every plausible reading
   // and is shown only when nothing else exists.
-  const latestPlausibleMs = Date.now() + 5 * 60_000;
+  const latestPlausibleMs = now + 5 * 60_000;
   const rows = await db.getAllAsync<Record<string, unknown>>(
     "select provider, account_key, account_label, plan, metric, used_percent, remaining_percent, remaining_label, resets_at, fetched_at from quota_snapshots where status = 'ok' order by provider, metric, julianday(fetched_at) > julianday(?), julianday(fetched_at) desc",
     [new Date(latestPlausibleMs).toISOString()],
@@ -604,8 +609,10 @@ export async function queryQuotas(db: SQLiteDatabase): Promise<QuotaCard[]> {
     const dedupKey = JSON.stringify([provider, String(r["account_key"]), metric]);
     if (seen.has(dedupKey)) continue; // freshest row wins (rows are ordered by collection time; demo rows may tie)
     seen.add(dedupKey);
+    const fetchedAt = Date.parse(String(r["fetched_at"]));
+    if (fetchedAt < now - QUOTA_HIDDEN_AFTER_MS) continue;
     const newest = accountNewest.get(quotaAccountIdentity(r));
-    if (newest !== undefined && Date.parse(String(r["fetched_at"])) < newest - QUOTA_METRIC_RETIRED_AFTER_MS) continue;
+    if (newest !== undefined && fetchedAt < newest - QUOTA_METRIC_RETIRED_AFTER_MS) continue;
     const usedPercent = r["used_percent"] === null ? null : Number(r["used_percent"]);
     const reportedRemaining = r["remaining_percent"] === null ? null : Number(r["remaining_percent"]);
     const remainingPercent = reportedRemaining ?? (usedPercent === null ? null : 100 - usedPercent);

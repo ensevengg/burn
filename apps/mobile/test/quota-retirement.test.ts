@@ -1,7 +1,7 @@
 /** A provider can withdraw a limit (a promotional model tier ends). The phone
  * must stop showing it instead of keeping its last reading forever. */
 import { expect, test } from "bun:test";
-import { queryQuotas } from "../src/data/repository";
+import { QUOTA_HIDDEN_AFTER_MS, queryQuotas } from "../src/data/repository";
 import { mirrorFixture } from "./mirror-fixture";
 import { addDirectMachine, pullDirectFromMachines } from "../src/lib/direct";
 import type { LiveApi, LivePing, MachineQuotaInput } from "@burn/sync-api";
@@ -144,4 +144,28 @@ test("two id-less accounts on different plans are not one account", async () => 
   clock += 3 * 60 * MINUTE;
   await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
   expect(await metrics(fx.db)).toEqual(["zai/no-account/tokens", "zai/no-account/web_searches"]);
+});
+
+test("a limit nobody has read for a week is hidden, and returns with the next reading", async () => {
+  const fx = mirrorFixture();
+  let clock = Date.UTC(2026, 10, 1);
+  const laptop = machine("laptop", () => clock);
+  const apiFor = () => laptop.api;
+  const shown = async () => (await queryQuotas(fx.db, clock)).map((card) => card.provider).sort();
+  const read = async (...providers: string[]) => {
+    laptop.state.quotas = providers.map((provider) => quota("weekly", { provider, accountKey: provider }));
+    await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
+  };
+  await addDirectMachine(fx.db, "http://laptop", { apiFor });
+  await read("claude", "grok");
+
+  // Grok's login is gone: its last reading only gets older.
+  clock += QUOTA_HIDDEN_AFTER_MS;
+  await read("claude");
+  expect(await shown()).toEqual(["claude", "grok"]);
+  clock += 1;
+  expect(await shown()).toEqual(["claude"]);
+
+  await read("claude", "grok");
+  expect(await shown()).toEqual(["claude", "grok"]);
 });

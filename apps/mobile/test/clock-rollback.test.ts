@@ -155,7 +155,7 @@ test("quotas keep updating after a machine clock is corrected backwards", async 
   serverNow = real + 10 * 60_000;
   used = 80;
   const [status] = await pullDirectFromMachines(fx.db, { apiFor: () => api, now: () => real + 10 * 60_000 });
-  const cards = await queryQuotas(fx.db);
+  const cards = await queryQuotas(fx.db, real + 10 * 60_000);
   expect(cards[0]!.usedPercent).toBe(80);
 });
 
@@ -193,7 +193,7 @@ test("a machine whose clock runs ahead cannot outrank a correct machine's freshe
     clock += HOUR;
     windowsUsed = used;
     await pullDirectFromMachines(fx.db, { apiFor, now: () => clock });
-    expect((await queryQuotas(fx.db))[0]!.usedPercent).toBe(used);
+    expect((await queryQuotas(fx.db, clock))[0]!.usedPercent).toBe(used);
   }
 });
 

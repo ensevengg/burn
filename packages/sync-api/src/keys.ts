@@ -24,6 +24,7 @@ import type { CostSource } from "./types";
  * rows for metrics the reading no longer contains, and the UI hides a metric
  * trailing its account's newest reading by over an hour. Accounts without an
  * id (NO_QUOTA_ACCOUNT) are told apart by plan for that comparison.
+ * A limit last read over a week ago is hidden too; its row is kept.
  *
  * environments and direct_machines: natural key = slug. WSL and Windows use
  * distinct slugs and may share a host_group.

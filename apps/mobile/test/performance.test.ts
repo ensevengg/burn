@@ -20,7 +20,7 @@ describe("quota account identity", () => {
       const adapter = {
         getAllAsync: async (sql: string) => db.query(sql).all(),
       } as unknown as SQLiteDatabase;
-      const cards = await queryQuotas(adapter);
+      const cards = await queryQuotas(adapter, Date.parse("2026-09-06T12:30:00Z"));
       expect(cards.map((q) => [q.accountKey, q.usedPercent, q.remainingPercent]).sort()).toEqual([
         ["one", 50, 48],
         ["two", 70, 30],
