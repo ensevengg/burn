@@ -6,13 +6,10 @@ import { humanize } from "../lib/labels";
 import { useTheme } from "../lib/theme-context";
 import { gutter, hairline, radius, spacing, type } from "../theme";
 import { Empty, Segmented, ShareBar } from "../ui/primitives";
-import { GrowBar, PressableScale, Skeleton, TweenText, useTweenedNumber } from "../ui/motion";
+import { GrowBar, PressableScale, Skeleton, TweenText } from "../ui/motion";
 import { Screen } from "../ui/screen";
 import { eventTokens, type BreakdownRow, type SessionRow } from "../data/repository";
 import { EXPLORE_RANGES, USAGE_RANGES, type UsageRangeId } from "../lib/usage-range";
-
-/** The sessions query's row cap: at the cap, the count is not the total. */
-const SESSION_LIMIT = 60;
 
 type Tab = "models" | "clients" | "workspaces" | "sessions";
 
@@ -23,13 +20,6 @@ const TABS = [
   { label: "Sessions", value: "sessions" },
 ] as const;
 
-const NOUNS: Record<Tab, [string, string]> = {
-  models: ["model", "models"],
-  clients: ["agent", "agents"],
-  workspaces: ["workspace", "workspaces"],
-  sessions: ["session", "sessions"],
-};
-
 /** Expanding a row animates the list's layout once, natively. */
 const expandAnimation = LayoutAnimation.create(220, LayoutAnimation.Types.easeInEaseOut, LayoutAnimation.Properties.opacity);
 
@@ -38,8 +28,6 @@ export function ExploreScreen() {
   const [rangeId, setRangeId] = useState<UsageRangeId>("30");
   const [expanded, setExpanded] = useState<string | null>(null);
   const windowDays = USAGE_RANGES[rangeId].days;
-  const { C } = useTheme();
-
   const models = useModelsQuery(windowDays, tab === "models");
   const clients = useClientsQuery(windowDays, tab === "clients");
   const workspaces = useWorkspacesQuery(windowDays, tab === "workspaces");
@@ -60,14 +48,12 @@ export function ExploreScreen() {
   // Placeholder rows are the previous range's numbers under the new chip.
   const outdated = tab === "sessions" ? sessions.isPlaceholderData : breakdown.isPlaceholderData;
 
-  const { maxValue, totalValue, totalCost, totalTokens } = useMemo(() => {
+  const { maxValue, totalValue } = useMemo(() => {
     const data = breakdown.data ?? [];
     const value = (row: BreakdownRow) => (modelMode ? eventTokens(row) : row.cost);
     return {
       maxValue: Math.max(0.000001, ...data.map(value)),
       totalValue: data.reduce((sum, row) => sum + value(row), 0),
-      totalCost: data.reduce((sum, row) => sum + row.cost, 0),
-      totalTokens: data.reduce((sum, row) => sum + eventTokens(row), 0),
     };
   }, [breakdown.data, modelMode]);
 
@@ -79,10 +65,6 @@ export function ExploreScreen() {
     setExpanded(null);
     setTab(next);
   };
-
-  const count = rows?.length ?? 0;
-  const [singular, plural] = NOUNS[tab];
-  const noun = count === 1 ? singular : plural;
 
   return (
     <Screen
@@ -109,13 +91,6 @@ export function ExploreScreen() {
                 <Segmented options={TABS} value={tab} onChange={changeTab} />
                 <Segmented options={EXPLORE_RANGES} value={rangeId} onChange={setRangeId} size="s" />
               </View>
-              {loading || tab === "sessions" ? (
-                <Text style={[type.muted, styles.summary, { color: C.faint }]}>
-                  {loading ? " " : count >= SESSION_LIMIT ? `Latest ${count} sessions` : `${count} ${noun}`}
-                </Text>
-              ) : (
-                <TotalsLine lead={`${count} ${noun}`} tokens={totalTokens} cost={totalCost} />
-              )}
             </>
           }
           ListEmptyComponent={loading ? <ListSkeleton /> : <Empty message="No usage in this window." />}
@@ -329,22 +304,9 @@ const SessionItem = memo(function SessionItem({
 
 const formatTok = (n: number) => `${formatTokens(n)} tok`;
 
-/** Window totals; glides when a refresh adds usage. */
-function TotalsLine({ lead, tokens, cost }: { lead: string; tokens: number; cost: number }) {
-  const { C } = useTheme();
-  const shownTokens = useTweenedNumber(tokens, 650);
-  const shownCost = useTweenedNumber(cost, 650);
-  return (
-    <Text style={[type.muted, styles.summary, { color: C.faint }]}>
-      {`${lead} · ${formatTokens(shownTokens)} tokens · ${formatCost(shownCost)}`}
-    </Text>
-  );
-}
-
 const styles = StyleSheet.create({
   outdated: { opacity: 0.4 },
-  controls: { paddingHorizontal: gutter, gap: spacing.s, marginTop: spacing.xs },
-  summary: { marginHorizontal: gutter, marginTop: spacing.m, marginBottom: spacing.xs },
+  controls: { paddingHorizontal: gutter, gap: spacing.s, marginTop: spacing.xs, marginBottom: spacing.s },
   item: { marginHorizontal: gutter, paddingVertical: 14 },
   itemTop: { flexDirection: "row", alignItems: "center", gap: spacing.m },
   rank: { width: 20, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] },
